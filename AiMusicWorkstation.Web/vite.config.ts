@@ -11,7 +11,6 @@ export default defineConfig({
         manualChunks(id) {
           if (!id.includes("node_modules")) return;
           if (id.includes("tone")) return "tone";
-          if (id.includes("svguitar")) return "svguitar";
           if (id.includes("react")) return "react";
           return "vendor";
         },
