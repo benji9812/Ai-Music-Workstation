@@ -8,6 +8,10 @@
 4. Push a branch only after the release gate in [SECURITY.md](SECURITY.md) is satisfied. Open a PR explicitly targeting `dev`. A protected Vercel Preview, not a production deployment, is the URL for owner testing.
 5. The PR should link the exact Preview and describe account access, the fixture, how to start a new job, and which actions are already cached. Merge only with green checks, owner approval and verified Vercel Git target settings. Check the target whenever the Git integration changes.
 
+## Verify Git identity before a private Vercel build
+
+Use the repository owner's GitHub-provided noreply address for both author and committer. Check the commit author in GitHub once the review branch is approved for push; then verify the exact protected Vercel deployment. Do not equate an email configuration change with a successful Vercel deployment.
+
 ## Environments
 
 - **Local development**: run `scripts/Start-LocalWorkstation.ps1` on Windows after following [CLEAN-BETA](infra/compute/CLEAN-BETA.md). Check its parameters with `Get-Help`; do not bind Python or Vite to the network. A database migration is a separate, explicit operation.
