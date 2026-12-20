@@ -9,6 +9,7 @@ using AiMusicWorkstation.Infrastructure.ExternalServices;
 using AiMusicWorkstation.Shared.Dto;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Moq;
 using Xunit;
@@ -265,6 +266,77 @@ public class ImportControllerTests
             "{}").SeparateStems(null));
 
         Assert.Equal(StatusCodes.Status400BadRequest, response.StatusCode);
+    }
+
+    [Theory]
+    [InlineData("{\"status\":\"success\",\"bpm\":105}", "success")]
+    [InlineData("{\"status\":\"error\",\"message\":\"private engine details\"}", "engine_error")]
+    [InlineData("invalid JSON", "engine_error")]
+    public async Task AnalyzeQuick_CorrelatesOnlyWithGatewayId_AndLogsSafeOutcome(
+        string upstreamPayload, string outcome)
+    {
+        const string header = "X-Correlation-ID";
+        const string clientId = "11111111111111111111111111111111";
+        const string filename = "private-recording.wav";
+        string? upstreamId = null;
+        var handler = new StubHttpMessageHandler(request =>
+        {
+            if (request.RequestUri!.AbsolutePath == "/health")
+            {
+                Assert.False(request.Headers.Contains(header));
+                return new HttpResponseMessage(HttpStatusCode.OK);
+            }
+
+            Assert.Equal("/analyze-quick", request.RequestUri.AbsolutePath);
+            upstreamId = Assert.Single(request.Headers.GetValues(header));
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(upstreamPayload, Encoding.UTF8, "application/json")
+            };
+        });
+        var config = new PythonEngineConfig { BaseUrl = "http://python.test/" };
+        var client = new HttpClient(handler) { BaseAddress = new Uri(config.BaseUrl) };
+        var manager = new PythonEngineManager(client, config, NullLogger<PythonEngineManager>.Instance);
+        var logger = new RecordingLogger();
+        var repository = new Mock<ILibraryRepository>();
+        var controller = new ImportController(new PythonEngineClient(client, manager), repository.Object, logger)
+        {
+            ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext() }
+        };
+        controller.Request.Headers[header] = clientId;
+
+        using var audio = new MemoryStream([0, 1, 2]);
+        var file = new FormFile(audio, 0, audio.Length, "file", filename);
+        var result = Assert.IsType<ContentResult>(await controller.AnalyzeQuick(file));
+
+        Assert.NotNull(upstreamId);
+        Assert.True(Guid.TryParseExact(upstreamId, "N", out _));
+        Assert.NotEqual(clientId, upstreamId);
+        Assert.Equal(upstreamId, controller.Response.Headers[header].ToString());
+        Assert.Equal(upstreamPayload, result.Content);
+        var entry = Assert.Single(logger.Entries);
+        Assert.Equal(upstreamId, entry["CorrelationId"]);
+        Assert.Equal(outcome, entry["Outcome"]);
+        Assert.True(Assert.IsType<double>(entry["ElapsedMs"]) >= 0);
+        Assert.DoesNotContain(entry.Values, value => value?.ToString() == clientId || value?.ToString() == filename);
+        repository.VerifyNoOtherCalls();
+    }
+
+    private sealed class RecordingLogger : ILogger<ImportController>
+    {
+        public List<Dictionary<string, object?>> Entries { get; } = [];
+
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+
+        public bool IsEnabled(LogLevel logLevel) => true;
+
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state,
+            Exception? exception, Func<TState, Exception?, string> formatter)
+        {
+            Assert.Null(exception);
+            var fields = Assert.IsAssignableFrom<IEnumerable<KeyValuePair<string, object?>>>(state);
+            Entries.Add(fields.ToDictionary());
+        }
     }
 
     private static ImportController CreateController(

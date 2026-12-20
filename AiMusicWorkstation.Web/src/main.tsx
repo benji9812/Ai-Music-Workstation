@@ -1,12 +1,13 @@
-import * as React from 'react'
-const { StrictMode } = React
-import { createRoot } from 'react-dom/client'
-import './index.css'
-import App from './App'
+import { StrictMode } from "react";
+import { createRoot } from "react-dom/client";
+import "./index.css";
 
+const entry = import.meta.env.VITE_LIBRARY_RECOVERY === "true"
+  ? import("./LibraryRecovery")
+  : import("./App");
 
-createRoot(document.getElementById('root')!).render(
-  <StrictMode>
-    <App />
-  </StrictMode>,
-)
+void entry.then(({ default: View }) => {
+  createRoot(document.getElementById("root")!).render(
+    <StrictMode><View /></StrictMode>,
+  );
+});

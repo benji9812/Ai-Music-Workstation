@@ -1,0 +1,7 @@
+# Allowlist the source required by the existing engine image. Never ship
+# workspace credentials, browser cookies, private audio, or venv/cache files.
+**
+!requirements.txt
+!requirements-constraints.txt
+!main.py
+!advanced_analysis.py

@@ -1,0 +1,135 @@
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+
+const { PGlite } = await import(process.env.AIMW_PGLITE_MODULE || "@electric-sql/pglite");
+const db = new PGlite();
+const sql = await readFile(new URL("./schema.sql", import.meta.url), "utf8");
+const bucket = "aimw-workspace-preview";
+const ownerA = randomUUID(), ownerB = randomUUID(), stranger = randomUUID();
+
+async function one(query, values = []) {
+  const { rows } = await db.query(query, values);
+  assert.equal(rows.length, 1);
+  return Object.values(rows[0])[0];
+}
+
+async function object(path, size, mime = "audio/mpeg") {
+  await db.query(
+    "INSERT INTO storage.objects VALUES ($1,$2,jsonb_build_object('size',$3::int,'mimetype',$4::text))",
+    [bucket, path, size, mime],
+  );
+}
+
+try {
+  // Test storage/auth contracts using fake tables only. No Supabase connection.
+  await db.exec(`
+    CREATE ROLE anon; CREATE ROLE authenticated; CREATE ROLE service_role;
+    CREATE SCHEMA auth; CREATE SCHEMA storage;
+    CREATE TABLE auth.users (id uuid PRIMARY KEY);
+    CREATE TABLE storage.buckets (
+      id text PRIMARY KEY, name text, public boolean, file_size_limit bigint, allowed_mime_types text[]
+    );
+    CREATE TABLE storage.objects (
+      bucket_id text, name text, metadata jsonb, PRIMARY KEY(bucket_id,name)
+    );
+    ALTER TABLE storage.buckets ENABLE ROW LEVEL SECURITY;
+    ALTER TABLE storage.objects ENABLE ROW LEVEL SECURITY;
+    GRANT USAGE ON SCHEMA storage TO anon,authenticated;
+    GRANT SELECT ON storage.objects TO anon,authenticated;
+    CREATE POLICY test_other_policy ON storage.objects FOR SELECT TO authenticated USING (true);
+  `);
+  await db.exec(sql);
+  for (const migration of ["catalog.sql", "split.sql"]) {
+    await db.exec(await readFile(new URL(migration, import.meta.url), "utf8"));
+  }
+  await db.query("INSERT INTO auth.users VALUES ($1),($2),($3)", [ownerA,ownerB,stranger]);
+  assert.equal(await one("SELECT public.aimw_wp_allowed($1)", [ownerA]), false);
+  assert.equal((await one("SELECT public.aimw_wp_prepare($1,'.mp3',1024)", [stranger])).error, "denied");
+  await db.query("INSERT INTO aimw_preview.allowed_accounts VALUES ($1),($2)", [ownerA,ownerB]);
+
+  assert.equal(await one("SELECT has_function_privilege('authenticated','public.aimw_wp_prepare(uuid,text,integer)','EXECUTE')"), false);
+  assert.equal(await one("SELECT has_function_privilege('service_role','public.aimw_wp_prepare(uuid,text,integer)','EXECUTE')"), true);
+  assert.equal(await one("SELECT has_schema_privilege('authenticated','aimw_preview','USAGE')"), false);
+  assert.equal(await one("SELECT public FROM storage.buckets WHERE id=$1", [bucket]), false);
+  assert.equal((await one("SELECT public.aimw_wp_prepare($1,'.mp3',20971521)", [ownerA])).error, "bad_input");
+
+  const a = await one("SELECT public.aimw_wp_prepare($1,'.mp3',1024)", [ownerA]);
+  const b = await one("SELECT public.aimw_wp_prepare($1,'.wav',2048)", [ownerB]);
+  assert.equal(a.status, "uploading");
+  assert.equal(await one("SELECT public.aimw_wp_status($1,$2)", [ownerB,a.id]), null);
+  assert.equal((await one("SELECT public.aimw_wp_submit($1,$2,'quick')", [ownerB,a.id])).error, "not_found");
+  assert.equal((await one("SELECT public.aimw_wp_submit($1,$2,'stems')", [ownerA,a.id])).error,"missing_upload");
+  await object(a.id + "/input.mp3",1024);
+  await object(b.id + "/input.wav",2048,"audio/wav");
+  await db.exec("SET ROLE authenticated");
+  assert.equal(await one("SELECT count(*)::int FROM storage.objects"),0);
+  await db.exec("RESET ROLE");
+  assert.equal((await one("SELECT public.aimw_wp_submit($1,$2,'stems')", [ownerA,a.id])).status,"queued");
+  assert.equal((await one("SELECT public.aimw_wp_submit($1,$2,'quick')", [ownerB,b.id])).status,"queued");
+  assert.equal((await one("SELECT public.aimw_wp_submit($1,$2,'quick')", [ownerA,a.id])).error,"conflict");
+
+  const first = await one("SELECT public.aimw_wp_claim()");
+  assert.equal(first.id,a.id);
+  assert.equal(await one("SELECT public.aimw_wp_claim()"),null);
+  await db.query("UPDATE aimw_preview.jobs SET lease_until=now()-interval '2 seconds' WHERE id=$1",[a.id]);
+  assert.equal((await one("SELECT public.aimw_wp_status($1,$2)",[ownerA,a.id])).status,"queued");
+  const second = await one("SELECT public.aimw_wp_claim()");
+  assert.equal(second.id,a.id);
+  assert.notEqual(first.lease_id,second.lease_id);
+  const meta = {durationSeconds:8,bpm:120,key:"C major"};
+  assert.equal((await one("SELECT public.aimw_wp_finish($1,$2,false,$3)", [a.id,first.lease_id,meta])).error,"stale_lease");
+  for (const stem of ["vocals","drums","bass","other"]) await object(a.id+"/"+first.lease_id+"/"+stem+".mp3",1024);
+  assert.equal((await one("SELECT public.aimw_wp_finish($1,$2,false,$3)", [a.id,second.lease_id,meta])).error,"missing_upload");
+  for (const stem of ["vocals","drums","bass","other"]) await object(a.id+"/"+second.lease_id+"/"+stem+".mp3",1024);
+  const done = await one("SELECT public.aimw_wp_finish($1,$2,false,$3)", [a.id,second.lease_id,meta]);
+  assert.equal(done.status, "succeeded");
+  assert.equal(done.completed_lease_id,second.lease_id);
+
+  const otherLease = await one("SELECT public.aimw_wp_claim()");
+  assert.equal(otherLease.id,b.id);
+  await db.query("DELETE FROM aimw_preview.allowed_accounts WHERE user_id=$1", [ownerB]);
+  assert.equal(await one("SELECT public.aimw_wp_status($1,$2)", [ownerB,b.id]),null);
+  assert.equal(await one("SELECT public.aimw_wp_lease($1,$2)", [b.id,otherLease.lease_id]),null);
+  assert.equal((await one("SELECT public.aimw_wp_finish($1,$2,false,$3)", [b.id,otherLease.lease_id,meta])).error,"stale_lease");
+  assert.equal(await one("SELECT public.aimw_wp_claim()"),null);
+  const c = await one("SELECT public.aimw_wp_prepare($1,'.mp3',4)", [ownerA]);
+  const d = await one("SELECT public.aimw_wp_prepare($1,'.mp3',4)", [ownerA]);
+  assert.equal(c.status,"uploading");
+  assert.equal(d.status,"uploading");
+  assert.equal((await one("SELECT public.aimw_wp_prepare($1,'.mp3',4)", [ownerA])).error,"capacity");
+  // Finish the revoked user's synthetic fixture before re-allowlisting for this owner check.
+  await db.query("UPDATE aimw_preview.jobs SET status='failed',lease_id=NULL,lease_until=NULL WHERE id=$1", [b.id]);
+  await db.query("INSERT INTO aimw_preview.allowed_accounts VALUES ($1)", [ownerB]);
+  const catalog = await one("SELECT public.aimw_wp_prepare_split($1)", [ownerA]);
+  assert.equal(catalog.mode, "quick");
+  const source = await one("SELECT public.aimw_wp_claim()");
+  assert.equal(source.id, catalog.id);
+  await object(catalog.id + "/input.wav", 9671866, "audio/wav");
+  assert.equal((await one("SELECT public.aimw_wp_catalog_uploaded($1,$2)", [catalog.id,source.lease_id])).status, "running");
+  assert.equal((await one("SELECT public.aimw_wp_finish($1,$2,false,$3)", [catalog.id,source.lease_id,meta])).status, "succeeded");
+
+  const select = (owner, stems) => one("SELECT public.aimw_wp_select_split($1,$2,$3::text[])", [owner,catalog.id,stems]);
+  const status = () => one("SELECT public.aimw_wp_split_state($1,$2)", [ownerA,catalog.id]);
+  assert.deepEqual((await status()).visible_stems, []);
+  assert.deepEqual((await status()).cached_assets, {});
+  assert.equal((await select(ownerB, ["vocals"])).error, "not_found");
+  assert.equal((await select(ownerA, ["vocals","vocals"])).error, "bad_input");
+  assert.equal((await select(ownerA, ["vocals"])).pending, true);
+  const child = await one("SELECT public.aimw_wp_claim()");
+  assert.equal(child.parent_id, catalog.id);
+  assert.deepEqual(child.requested_stems, ["vocals"]);
+  const finish = () => one("SELECT public.aimw_wp_finish_split($1,$2,false)", [child.id,child.lease_id]);
+  assert.equal((await finish()).error, "missing_upload");
+  await object(child.id + "/" + child.lease_id + "/vocals.mp3", 1024);
+  assert.equal((await finish()).status, "succeeded");
+  assert.deepEqual((await status()).visible_stems, ["vocals"]);
+  assert.equal((await select(ownerA, [])).pending, false);
+  assert.deepEqual((await status()).visible_stems, []);
+  assert.equal((await select(ownerA, ["vocals"])).pending, false);
+  assert.deepEqual((await status()).visible_stems, ["vocals"]);
+  assert.equal(await one("SELECT count(*)::int FROM aimw_preview.jobs WHERE parent_id=$1", [catalog.id]), 1);
+  console.log("Isolated SQL verified: owner/lease protection, queue limits, and optional stems with cached reuse.");
+} finally {
+  await db.close();
+}

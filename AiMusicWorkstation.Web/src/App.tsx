@@ -6,7 +6,12 @@ import { supabase } from "./lib/supabaseClient";
 import { LoginForm } from "./components/LoginForm";
 import { RegisterForm } from "./components/RegisterForm";
 import { Landing } from "./Landing";
+import { OptionalStemSelection } from "./components/OptionalStemSelection";
 import { useAuthStore } from "./store/authStore";
+import { WORKSPACE_PREVIEW, STRICT_LINK_PREVIEW, CATALOG_SAMPLE_URL, runCatalogPreview,
+  runWorkspacePreview, readPreviewStatus, selectPreviewStems, type PreviewStem, type PreviewStatus, type WorkspaceMode } from "./lib/workspacePreview";
+import { useLibrary } from "./lib/useLibrary";
+import { pollJob, type JobStatus } from "./lib/pollJob";
 import { applyLiveStemGain, calculateStemGain } from "./mixerGain";
 import {
   buildSavedProjectState,
@@ -23,13 +28,13 @@ type ChordEntry = { time: number; chord: string };
 type Section = { label: string; start: number; end: number };
 
 type AnalysisResult = {
-  bpm?: number;
+  bpm?: number | null;
   bpmSource?: AnalysisSource;
-  key?: string;
+  key?: string | null;
   keySource?: AnalysisSource;
   chords?: ChordEntry[];
   chordsSource?: AnalysisSource;
-  time_signature?: number;
+  time_signature?: number | null;
   timeSigSource?: AnalysisSource;
   lyrics?: LyricSegment[];
   lyricsSource?: AnalysisSource;
@@ -55,12 +60,6 @@ type EditableSection = {
   label: string;
   start: string;
   end: string;
-};
-
-type SongGroup = {
-  id: string;
-  name: string;
-  createdAt: string;
 };
 
 const formatTime = (sec: number) => {
@@ -398,7 +397,9 @@ function SongStructurePanel({
 
 const API_URL =
   import.meta.env.VITE_API_URL ||
-  "https://aimusicworkstation-api-e5eyc7b2bgemh5en.swedencentral-01.azurewebsites.net";
+  (import.meta.env.DEV
+    ? "http://localhost:5082"
+    : "https://aimusicworkstation-api-e5eyc7b2bgemh5en.swedencentral-01.azurewebsites.net");
 
 export const getActiveLyricIndex = (
   lyrics: LyricSegment[],
@@ -581,8 +582,6 @@ function parseChord(chord: string): { root: string; quality: string } {
   if (!match) return { root: chord, quality: "" };
   return { root: match[1], quality: match[2] || "" };
 }
-// ChordDiagram is now imported from ./ChordDiagram (svguitar-based)
-
 // Web Audio Context for Metronome beep
 const audioCtx = new (
   window.AudioContext || (window as any).webkitAudioContext
@@ -847,37 +846,25 @@ export default function App() {
   const [isSeparatingStems, setIsSeparatingStems] = useState(false);
   const [separateStemsProgress, setSeparateStemsProgress] = useState(0);
 
-  const [projects, setProjects] = useState<SongProject[]>([]);
-  const [groups, setGroups] = useState<SongGroup[]>([]);
-  const [collapsedGroups, setCollapsedGroups] = useState<
-    Record<string, boolean>
-  >({});
+  const accountId = session?.user.id;
+  const { projects, groups, projectsLoaded, projectError, groupError, pending: libraryPending, fetchLibrary } =
+    useLibrary(initialized && !WORKSPACE_PREVIEW ? accountId : undefined, authFetch, API_URL);
+  const [pickedStems, setPickedStems] = useState<PreviewStem[]>([]);
+  const [savedStems, setSavedStems] = useState<PreviewStem[]>([]);
+  const [selectingStems, setSelectingStems] = useState(false);
+  const [previewMode, setPreviewMode] = useState<WorkspaceMode>("quick");
+  const [previewJob, setPreviewJob] = useState<{id: string; owner: string} | null>(null);
+  const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
   const [showNewGroupInput, setShowNewGroupInput] = useState(false);
   const [newGroupName, setNewGroupName] = useState("");
   const [urlInput, setUrlInput] = useState("");
-  const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const importRef = useRef<AbortController | null>(null);
+  const localUploadRef = useRef<AbortController | null>(null);
+  const localAudioUrlRef = useRef<string | null>(null);
+  const resumableImport = useRef<{ id: string; accountId: string } | null>(null);
+  const [canResumeImport, setCanResumeImport] = useState(false);
   const projectLoadTokenRef = useRef(0);
   const projectLoadAbortRef = useRef<AbortController | null>(null);
-
-  const fetchLibrary = React.useCallback(async () => {
-    try {
-      const [projectsResp, groupsResp] = await Promise.all([
-        authFetch(`${API_URL}/api/library/projects`),
-        authFetch(`${API_URL}/api/groups`),
-      ]);
-      if (projectsResp.ok) {
-        const data = await projectsResp.json();
-        const normalized = Array.isArray(data) ? data : (data.projects ?? []);
-        setProjects(normalized);
-      }
-      if (groupsResp.ok) {
-        const data = await groupsResp.json();
-        setGroups(data);
-      }
-    } catch (e) {
-      console.error("Failed to fetch library", e);
-    }
-  }, [authFetch, setProjects, setGroups]);
 
   const createGroup = async (name: string) => {
     try {
@@ -930,10 +917,16 @@ export default function App() {
   };
 
   useEffect(() => {
-    if (initialized && session) {
-      fetchLibrary();
-    }
-  }, [initialized, session, fetchLibrary]);
+    return () => {
+      importRef.current?.abort();
+      importRef.current = null;
+      localUploadRef.current?.abort();
+      if (localAudioUrlRef.current) URL.revokeObjectURL(localAudioUrlRef.current);
+      localAudioUrlRef.current = null;
+      resumableImport.current = null;
+      projectLoadAbortRef.current?.abort();
+    };
+  }, [accountId]);
 
   useEffect(() => {
     return () => {
@@ -1270,6 +1263,17 @@ export default function App() {
   };
 
   const loadProject = async (p: SongProject) => {
+    localUploadRef.current?.abort();
+    if (localAudioUrlRef.current) URL.revokeObjectURL(localAudioUrlRef.current);
+    localAudioUrlRef.current = null;
+    if (importRef.current) {
+      importRef.current.abort();
+      importRef.current = null;
+      setLoading(false);
+      setImportProgress(null);
+    }
+    resumableImport.current = null;
+    setCanResumeImport(false);
     projectLoadAbortRef.current?.abort();
     const abortController = new AbortController();
     projectLoadAbortRef.current = abortController;
@@ -1382,132 +1386,111 @@ export default function App() {
     }
   };
 
-  const handleYoutubeImport = async () => {
-    if (!urlInput) return;
+  const handleYoutubeImport = async (resume = false) => {
+    if (!accountId || (!resume && !urlInput)) return;
+    const existing = resumableImport.current;
+    if (resume && (!existing || existing.accountId !== accountId)) return;
+    importRef.current?.abort();
+    const controller = new AbortController();
+    importRef.current = controller;
+    setCanResumeImport(false);
+    if (!resume) resumableImport.current = null;
     setLoading(true);
     setError(null);
     setImportProgress({ stage: "⏳ Starting import...", progress: 0 });
 
     try {
-      // Start the async job for quick analysis
-      const startResp = await authFetch(
-        `${API_URL}/api/import/start-analyze-quick-job`,
-        {
+      let jobId = existing?.id;
+      if (!resume) {
+        const response = await authFetch(`${API_URL}/api/import/start-analyze-quick-job`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ url: urlInput }),
-        },
-      );
-      const startData = await startResp.json();
-      if (!startResp.ok || startData.status === "error") {
-        setError(startData.message || "Failed to start quick analysis");
-        setLoading(false);
-        setImportProgress(null);
-        return;
+          signal: controller.signal,
+        });
+        if (!response.ok) throw new Error(`Could not start import (HTTP ${response.status}).`);
+        const data = await response.json();
+        if (data.status === "error" || typeof data.job_id !== "string" || !data.job_id) {
+          throw new Error("Could not start import.");
+        }
+        jobId = data.job_id;
+      }
+      if (!jobId || controller.signal.aborted) return;
+      resumableImport.current = { id: jobId, accountId };
+      const statusData = await pollJob<AnalysisResult>({
+        request: (signal) => authFetch(`${API_URL}/api/import/status/${encodeURIComponent(jobId)}`, { signal }),
+        onProgress: (status: JobStatus<AnalysisResult>) => setImportProgress({
+          stage: status.stage || "...",
+          progress: status.progress ?? 0,
+        }),
+        signal: controller.signal,
+      });
+      if (controller.signal.aborted) return;
+      resumableImport.current = null;
+      if (statusData.status !== "done" || !statusData.result) {
+        throw new Error(statusData.error || "Import did not complete.");
       }
 
-      const jobId: string = startData.job_id;
+      const data: AnalysisResult = statusData.result;
+      setResult({ ...data, original_path: data.original_path });
+      const trackTitle = data.title || "Unknown Track";
+      const trackArtist = data.artist || "Unknown Artist";
+      setNowPlaying({ title: trackTitle, artist: trackArtist });
+      setCurrentProjectId(null);
+      setUrlInput("");
 
-      // Poll every 2 seconds
-      if (pollRef.current) clearInterval(pollRef.current);
-      pollRef.current = setInterval(async () => {
-        try {
-          const statusResp = await authFetch(
-            `${API_URL}/api/import/status/${jobId}`,
-          );
-          const statusData = await statusResp.json();
+      const originalPathOnServer = data.original_path;
+      setStructure(null);
+      setIsPlaying(false);
+      setCurrentTime(0);
+      setSliderTime(0);
+      if (localAudioUrlRef.current) URL.revokeObjectURL(localAudioUrlRef.current);
+      localAudioUrlRef.current = null;
 
-          setImportProgress({
-            stage: statusData.stage || "...",
-            progress: statusData.progress ?? 0,
-          });
+      // Set duration from the quick analysis result
+      if (data.duration_seconds && data.duration_seconds > 0) {
+        durationGuardRef.current = data.duration_seconds;
+        setDuration(data.duration_seconds);
+        setDurationReady(true);
+      }
 
-          if (statusData.status === "done" && statusData.result) {
-            clearInterval(pollRef.current!);
-            pollRef.current = null;
-            setLoading(false);
-            setImportProgress(null);
-
-            const data: AnalysisResult = statusData.result;
-            setResult({ ...data, original_path: data.original_path });
-            const trackTitle = data.title || "Unknown Track";
-            const trackArtist = data.artist || "Unknown Artist";
-            setNowPlaying({ title: trackTitle, artist: trackArtist });
-            setCurrentProjectId(null);
-            setUrlInput("");
-
-            // Capture original_path from quick analysis result
-            const originalPathOnServer = data.original_path;
-            if (originalPathOnServer) {
-              setResult((prev) => ({
-                ...prev,
-                original_path: originalPathOnServer,
-              }));
-            }
-
-            // Set duration from the quick analysis result
-            if (data.duration_seconds && data.duration_seconds > 0) {
-              durationGuardRef.current = data.duration_seconds;
-              setDuration(data.duration_seconds);
-              setDurationReady(true);
-            }
-
-            // Load the original track for playback
-            Object.values(stems.current).forEach((audio) => (audio.src = ""));
-            if (originalPathOnServer) {
-              const originalEl = stems.current.original;
-              setDurationReady(false);
-              const onLocalMetadata = () => {
-                const rawDuration = originalEl.duration;
-                if (Number.isFinite(rawDuration) && rawDuration > 0) {
-                  durationGuardRef.current = rawDuration;
-                  setDuration(rawDuration);
-                  setDurationReady(true);
-                }
-                originalEl.removeEventListener("loadedmetadata", onLocalMetadata);
-              };
-              originalEl.addEventListener("loadedmetadata", onLocalMetadata);
-              
-              originalEl.src = `${API_URL}/api/analysis/audio/${originalPathOnServer}`;
-              setVolumes({ original: 80 });
-              setMutes({ original: false });
-              setSolos({ original: false });
-            } else {
-              setVolumes({});
-              setMutes({});
-              setSolos({});
-            }
-
-            // Sync with the real DB record (replaces the optimistic entry with
-            // the persisted one that has the correct id and full metadata).
-            refreshLibrary();
-
-            fetchStructureAsync({
-              artist: trackArtist,
-              title: trackTitle,
-              duration: data.duration_seconds || 180,
-              filePath: data.original_path,
-            });
-
-            if (data.original_path) {
-              fetchLyricsAsync(data.original_path, currentProjectId);
-            }
-          } else if (statusData.status === "error") {
-            clearInterval(pollRef.current!);
-            pollRef.current = null;
-            setError(statusData.error || "Import failed");
-            setLoading(false);
-            setImportProgress(null);
+      // Load the original track for playback
+      Object.values(stems.current).forEach((audio) => (audio.src = ""));
+      if (originalPathOnServer) {
+        const originalEl = stems.current.original;
+        setDurationReady(false);
+        const onLocalMetadata = () => {
+          const rawDuration = originalEl.duration;
+          if (Number.isFinite(rawDuration) && rawDuration > 0) {
+            durationGuardRef.current = rawDuration;
+            setDuration(rawDuration);
+            setDurationReady(true);
           }
-        } catch (pollErr: any) {
-          // Network glitch — keep polling
-          console.warn("Poll error (will retry):", pollErr.message);
-        }
-      }, 2000);
-    } catch (e: any) {
-      setError("Network error: " + e.message);
-      setLoading(false);
-      setImportProgress(null);
+          originalEl.removeEventListener("loadedmetadata", onLocalMetadata);
+        };
+        originalEl.addEventListener("loadedmetadata", onLocalMetadata);
+
+        originalEl.src = `${API_URL}/api/analysis/audio/${originalPathOnServer}`;
+        setVolumes({ original: 80 });
+        setMutes({ original: false });
+        setSolos({ original: false });
+      } else {
+        setVolumes({});
+        setMutes({});
+        setSolos({});
+      }
+
+    } catch (e: unknown) {
+      if (!controller.signal.aborted) {
+        setError(e instanceof Error ? e.message : "Import failed.");
+        setCanResumeImport(Boolean(resumableImport.current));
+      }
+    } finally {
+      if (importRef.current === controller) {
+        importRef.current = null;
+        setLoading(false);
+        setImportProgress(null);
+      }
     }
   };
 
@@ -1924,161 +1907,285 @@ export default function App() {
 
   const triggerFileInput = () => fileInputRef.current?.click();
 
+  const toPreviewStemPlayback = (signedStems: Record<string, string>) => {
+    for (const [name, url] of Object.entries(signedStems)) {
+      // The short-lived URL is its own access grant. Don't attach user tokens to storage requests.
+      if (stems.current[name]) stems.current[name].src = url;
+    }
+  };
+
+  const displayCatalogAudio = (remote: PreviewStatus, signal: AbortSignal, originalOnly = false) => {
+    const tracks = originalOnly ? {} : remote.stems ?? {};
+    const names = Object.keys(tracks);
+    for (const audio of Object.values(stems.current)) {
+      audio.pause();
+      audio.removeAttribute("src");
+    }
+    setIsPlaying(false);
+    setCurrentTime(0);
+    setSliderTime(0);
+    setVolumes(Object.fromEntries((names.length ? names : ["original"]).map(name => [name, 80])));
+    setMutes({});
+    setSolos({});
+    setResult(current => current && ({...current,extracted_stems:names.length ? tracks : undefined}));
+    if (names.length) toPreviewStemPlayback(tracks);
+    else if (remote.originalUrl) void loadAudioMetadata(stems.current.original, remote.originalUrl, value => {
+      durationGuardRef.current = value;
+      setDuration(value);
+      setDurationReady(true);
+    }, signal);
+  };
+
+  const updateCatalogStems = async () => {
+    if (!previewJob || previewJob.owner !== accountId || selectingStems) return;
+    const controller = localUploadRef.current;
+    if (!controller || controller.signal.aborted) return;
+    setSelectingStems(true);
+    setError(null);
+    try {
+      const session = (await supabase.auth.getSession()).data.session;
+      if (session?.user.id !== accountId) throw new Error("Please sign in again.");
+      const remote = await selectPreviewStems(previewJob.id,pickedStems,session.access_token,controller.signal);
+      if (controller.signal.aborted || localUploadRef.current !== controller) return;
+      setPickedStems(remote.selected ?? []);
+      setSavedStems(remote.selected ?? []);
+      displayCatalogAudio(remote,controller.signal);
+    } catch (e: unknown) {
+      if (!controller.signal.aborted) setError(e instanceof Error ? e.message : "Track selection did not finish.");
+    } finally {
+      if (!controller.signal.aborted && localUploadRef.current === controller) setSelectingStems(false);
+    }
+  };
+
+  const playStoredPreviewOriginal = async () => {
+    if (!previewJob || previewJob.owner !== accountId || !session) return;
+    const controller = localUploadRef.current;
+    if (!controller || controller.signal.aborted) return;
+    try {
+      const data = await readPreviewStatus(previewJob.id, session.access_token, controller.signal, STRICT_LINK_PREVIEW);
+      if (controller.signal.aborted || !data.originalUrl) return;
+      if (STRICT_LINK_PREVIEW) { displayCatalogAudio(data,controller.signal,true); return; }
+      for (const audio of Object.values(stems.current)) {
+        audio.pause();
+        audio.removeAttribute("src");
+      }
+      setIsPlaying(false);
+      setCurrentTime(0);
+      setSliderTime(0);
+      setResult(current => current && ({...current, extracted_stems: undefined}));
+      setVolumes({original: 80});
+      setMutes({original: false});
+      setSolos({original: false});
+      void loadAudioMetadata(stems.current.original, data.originalUrl, (value) => {
+        durationGuardRef.current = value;
+        setDuration(value);
+        setDurationReady(true);
+      }, controller.signal);
+    } catch (e: unknown) {
+      if (!controller.signal.aborted) setError(e instanceof Error ? e.message : "Private playback failed.");
+    }
+  };
+
+  const refreshPreviewStems = async () => {
+    if (!previewJob || previewJob.owner !== accountId || !session) return;
+    const controller = localUploadRef.current;
+    if (!controller || controller.signal.aborted) return;
+    try {
+      const data = await readPreviewStatus(previewJob.id, session.access_token, controller.signal, STRICT_LINK_PREVIEW);
+      if (controller.signal.aborted) return;
+      if (STRICT_LINK_PREVIEW) { displayCatalogAudio(data,controller.signal); return; }
+      if (!data.stems || Object.keys(data.stems).length !== 4) return;
+      for (const audio of Object.values(stems.current)) {
+        audio.pause();
+        audio.removeAttribute("src");
+      }
+      toPreviewStemPlayback(data.stems);
+      setIsPlaying(false);
+      setCurrentTime(0);
+      setSliderTime(0);
+      setVolumes(Object.fromEntries(Object.keys(data.stems).map(name => [name,80])));
+      setMutes({});
+      setSolos({});
+      setResult(current => current && ({...current, extracted_stems: data.stems}));
+    } catch (e: unknown) {
+      if (!controller.signal.aborted) setError(e instanceof Error ? e.message : "Private stems are unavailable.");
+    }
+  };
+
+  const acceptPreviewResult = (remote: PreviewStatus, accountId: string) => {
+    const summary = remote.analysis;
+    if (!summary) return;
+    setPreviewJob({id: remote.jobId, owner: accountId});
+    setResult({
+      bpm: summary.bpm,
+      key: summary.key,
+      time_signature: summary.timeSignature,
+      duration_seconds: summary.durationSeconds,
+      chords: summary.chords,
+    });
+    if (remote.stems && Object.keys(remote.stems).length === 4) {
+      const stemNames = Object.keys(remote.stems);
+      for (const audio of Object.values(stems.current)) {
+        audio.pause();
+        audio.removeAttribute("src");
+      }
+      toPreviewStemPlayback(remote.stems);
+      setResult((current) => current && ({ ...current, extracted_stems: remote.stems }));
+      setVolumes(Object.fromEntries(stemNames.map((name) => [name, 80])));
+      setMutes({});
+      setSolos({});
+      setDuration(summary.durationSeconds);
+      durationGuardRef.current = summary.durationSeconds;
+      setDurationReady(true);
+      setCurrentTime(0);
+      setSliderTime(0);
+      setIsPlaying(false);
+    }
+    setDuration(summary.durationSeconds);
+    durationGuardRef.current = summary.durationSeconds;
+    setDurationReady(true);
+  };
+
+  const handleCatalogImport = async () => {
+    if (!STRICT_LINK_PREVIEW || !accountId || loading || selectingStems) return;
+    importRef.current?.abort();
+    localUploadRef.current?.abort();
+    projectLoadAbortRef.current?.abort();
+    const controller = new AbortController();
+    localUploadRef.current = controller;
+    setError(null);
+    setNowPlaying(null);
+    setLoading(true);
+    setPreviewJob(null);
+    setResult(null);
+    setStructure(null);
+    setCurrentProjectId(null);
+    setIsPlaying(false);
+    setCurrentTime(0);
+    setSliderTime(0);
+    setDuration(0);
+    setDurationReady(false);
+    durationGuardRef.current = 0;
+    for (const audio of Object.values(stems.current)) {
+      audio.pause();
+      audio.removeAttribute("src");
+    }
+    try {
+      const {data: {session: catalogSession}} = await supabase.auth.getSession();
+      if (controller.signal.aborted) return;
+      if (catalogSession?.user.id !== accountId) throw new Error("Please sign in again to test this link.");
+      const remote = await runCatalogPreview(urlInput, catalogSession.access_token, controller.signal,
+        (stage) => setImportProgress({stage, progress: 0}));
+      if (controller.signal.aborted || localUploadRef.current !== controller || !remote.analysis) return;
+      setNowPlaying({title: "Vocal Sample 37", artist: "Enlia"});
+      acceptPreviewResult(remote, accountId);
+      setPickedStems(remote.selected ?? []);
+      setSavedStems(remote.selected ?? []);
+      displayCatalogAudio(remote,controller.signal,true);
+    } catch (e: unknown) {
+      if (!controller.signal.aborted) setError(e instanceof Error ? e.message : "The verified link could not be imported.");
+    } finally {
+      if (!controller.signal.aborted && localUploadRef.current === controller) {
+        setLoading(false);
+        setImportProgress(null);
+      }
+    }
+  };
+
   const analyzeFile = async (selectedFile: File) => {
+    if (!accountId) return;
+    importRef.current?.abort();
+    importRef.current = null;
+    resumableImport.current = null;
+    setCanResumeImport(false);
+    projectLoadAbortRef.current?.abort();
+    projectLoadTokenRef.current++;
+    localUploadRef.current?.abort();
+    const controller = new AbortController();
+    localUploadRef.current = controller;
     setLoading(true);
     setError(null);
-    // Start with a specific "uploading" state for clarity
-    setImportProgress({ stage: "⬆️ Uploading file...", progress: 0 });
+    setImportProgress({ stage: "Uploading for quick analysis…", progress: 0 });
+    setResult(null);
+    setStructure(null);
+    setCurrentProjectId(null);
+    const fileName = selectedFile.name.replace(/\.[^.]+$/, "");
+    setNowPlaying({ title: fileName, artist: WORKSPACE_PREVIEW ? "Private Preview" : "Local Upload" });
+    setPreviewJob(null);
+    setCurrentTime(0);
+    setSliderTime(0);
+    setIsPlaying(false);
+    durationGuardRef.current = 0;
+    setDuration(0);
+    setDurationReady(false);
 
-    let analysisSucceeded = false;
+    for (const audio of Object.values(stems.current)) {
+      audio.pause();
+      audio.removeAttribute("src");
+    }
+    if (localAudioUrlRef.current) URL.revokeObjectURL(localAudioUrlRef.current);
+    const originalUrl = URL.createObjectURL(selectedFile);
+    localAudioUrlRef.current = originalUrl;
+    void loadAudioMetadata(stems.current.original, originalUrl, (seconds) => {
+      if (localAudioUrlRef.current !== originalUrl) return;
+      durationGuardRef.current = seconds;
+      setDuration(seconds);
+      setDurationReady(true);
+    }, controller.signal);
+    setVolumes({ original: 80 });
+    setMutes({ original: false });
+    setSolos({ original: false });
 
     try {
-      const {
-        data: { session },
-      } = await supabase.auth.getSession();
-      const token = session?.access_token;
+      const { data: { session: uploadSession } } = await supabase.auth.getSession();
+      if (controller.signal.aborted) return;
+      if (uploadSession?.user.id !== accountId) throw new Error("Please sign in again to analyze this file.");
+      if (WORKSPACE_PREVIEW) {
+        const remote = await runWorkspacePreview(selectedFile, previewMode, uploadSession.access_token, controller.signal,
+          (stage) => setImportProgress({ stage, progress: 0 }));
+        if (controller.signal.aborted || localUploadRef.current !== controller || !remote.analysis) return;
+        acceptPreviewResult(remote, accountId);
+        setLoading(false);
+        setImportProgress(null);
+        return;
+      }
       const xhr = new XMLHttpRequest();
       xhr.open("POST", `${API_URL}/api/import/analyze-quick`, true);
-      if (token) {
-        xhr.setRequestHeader("Authorization", `Bearer ${token}`);
-      }
-
-      // This is the key part for upload progress
+      xhr.timeout = 120000;
+      xhr.setRequestHeader("Authorization", `Bearer ${uploadSession.access_token}`);
+      controller.signal.addEventListener("abort", () => xhr.abort(), { once: true });
       xhr.upload.onprogress = (event) => {
-        if (event.lengthComputable) {
-          const percentComplete = Math.round(
-            (event.loaded / event.total) * 100,
-          );
-          setImportProgress({
-            stage: "⬆️ Uploading file...",
-            progress: percentComplete,
-          });
-        }
+        if (controller.signal.aborted || !event.lengthComputable) return;
+        const progress = Math.round(event.loaded / event.total * 100);
+        setImportProgress({ stage: progress === 100 ? "Analyzing…" : "Uploading for quick analysis…", progress });
       };
-
-      xhr.onload = async () => {
-        // Once uploaded, we move to the analysis stage
-        setImportProgress({ stage: "🤖 Analyzing...", progress: 100 });
-
-        if (xhr.status < 200 || xhr.status >= 300) {
-          let errorMsg = `Upload failed with status: ${xhr.status}`;
-          try {
-            const errData = JSON.parse(xhr.responseText);
-            errorMsg =
-              errData.error ||
-              errData.message ||
-              errData.detail ||
-              xhr.statusText;
-          } catch {
-            // response is not json
+      xhr.onload = () => {
+        if (controller.signal.aborted) return;
+        try {
+          const data: AnalysisResult & { detail?: unknown } = JSON.parse(xhr.responseText);
+          if (xhr.status < 200 || xhr.status >= 300 || data.status !== "success" || data.error) {
+            const detail = typeof data.detail === "string" ? data.detail : null;
+            setError(data.error || data.message || detail || `Analysis failed (HTTP ${xhr.status}). Original playback is still available.`);
+            return;
           }
-          setError(errorMsg);
-          analysisSucceeded = false;
-          return;
-        }
-
-        const data: AnalysisResult = JSON.parse(xhr.responseText);
-        if (data.error || data.status === "error") {
-          setError(data.error || data.message || "Analysis failed on server.");
-          analysisSucceeded = false;
-          return;
-        }
-
-        analysisSucceeded = true;
-        setResult(data); // Store the quick analysis results
-        const fileName = selectedFile.name.replace(/\.[^.]+$/, "");
-        setNowPlaying({ title: fileName, artist: "Local Upload" });
-        setCurrentProjectId(null);
-        setCurrentTime(0);
-        setSliderTime(0);
-
-        // For quick analysis, we get the original_path (temp file on server)
-        // Store this for later stem separation.
-        const originalPathOnServer = data.original_path;
-        if (originalPathOnServer) {
-          setResult((prev) => ({
-            ...prev,
-            original_path: originalPathOnServer,
-          }));
-        }
-
-        // Set duration from the quick analysis result
-        if (data.duration_seconds && data.duration_seconds > 0) {
-          durationGuardRef.current = data.duration_seconds;
-          setDuration(data.duration_seconds);
-          setDurationReady(true);
-        } else {
-          // Fallback: If no duration from analysis, load local file to get duration
-          const objectUrl = URL.createObjectURL(selectedFile);
-          const localAudio = new Audio(objectUrl);
-          localAudio.addEventListener("loadedmetadata", () => {
-            if (localAudio.duration && localAudio.duration > 0) {
-              durationGuardRef.current = localAudio.duration;
-              setDuration(localAudio.duration);
-              setDurationReady(true);
-            }
-            URL.revokeObjectURL(objectUrl); // Clean up
-          });
-        }
-
-        // No stems are loaded yet with analyze-quick, so don't call loadStemsFromPath
-        // Instead, load the original file into the original stem for playback
-        const objectUrl = URL.createObjectURL(selectedFile);
-        setDurationReady(false); // Reset while loading local original
-        Object.values(stems.current).forEach((audio) => (audio.src = ""));
-        const originalEl = stems.current.original;
-        const onLocalMetadata = () => {
-          const rawDuration = originalEl.duration;
-          if (Number.isFinite(rawDuration) && rawDuration > 0) {
-            durationGuardRef.current = rawDuration;
-            setDuration(rawDuration);
-            setDurationReady(true);
-          }
-          originalEl.removeEventListener("loadedmetadata", onLocalMetadata);
-        };
-        originalEl.addEventListener("loadedmetadata", onLocalMetadata);
-        // Only load the "original" stem
-        stems.current.original.src = objectUrl;
-        // Reset current mixer states as only "original" is playing
-        setVolumes({ original: 80 });
-        setMutes({ original: false });
-        setSolos({ original: false });
-
-        fetchStructureAsync({
-          artist: "Local Upload",
-          title: fileName,
-          duration: data.duration_seconds || 180,
-          filePath: data.original_path,
-        });
-
-        if (data.original_path) {
-          fetchLyricsAsync(data.original_path, currentProjectId);
+          setResult(data);
+        } catch {
+          setError(`Analysis returned an unexpected response (HTTP ${xhr.status}). Original playback is still available.`);
         }
       };
-
-      xhr.onerror = () => {
-        setError("A network error occurred during the upload.");
-        analysisSucceeded = false;
-      };
-
-      // This part runs after the 'onload' and 'onerror' handlers are defined.
-      // It needs a final block to clean up state.
+      xhr.onerror = () => { if (!controller.signal.aborted) setError("Analysis service could not be reached. Original playback is still available."); };
+      xhr.ontimeout = () => setError("Analysis timed out. Original playback is still available.");
       xhr.onloadend = () => {
-        if (analysisSucceeded) {
-          refreshLibrary();
-          setImportProgress(null); // Clear progress on success
-        } else {
-          // Also clear progress on failure, error is already set
-          setImportProgress(null);
-        }
+        if (localUploadRef.current !== controller) return;
         setLoading(false);
+        setImportProgress(null);
       };
-
       const form = new FormData();
       form.append("file", selectedFile);
       xhr.send(form);
-    } catch (e: any) {
-      setError("An unexpected error occurred: " + e.message);
+    } catch (e: unknown) {
+      if (localUploadRef.current !== controller || controller.signal.aborted) return;
+      setError(e instanceof Error ? e.message : "Could not start analysis.");
       setLoading(false);
       setImportProgress(null);
     }
@@ -2354,7 +2461,7 @@ export default function App() {
   // ─────────────────────────────────────────────────────────────────────────
 
   const canSeparateStems =
-    nowPlaying !== null && // A song is loaded
+    !WORKSPACE_PREVIEW && nowPlaying !== null && // A song is loaded
     result?.original_path !== undefined && // We have the original path to the file on the server
     (!result?.extracted_stems ||
       Object.keys(result.extracted_stems).length === 0); // Stems haven't been separated yet
@@ -2475,6 +2582,38 @@ export default function App() {
   return (
     <div className="app-container">
       {/* COLUMN 1: LIBRARY */}
+      {WORKSPACE_PREVIEW ? (
+        <aside className="col-library">
+          <div className="glass-panel">
+            <h2 className="section-title">Private Preview</h2>
+            <p>{STRICT_LINK_PREVIEW
+              ? "Strict link test. Only the reviewed Audius recording is enabled; no other recording will be substituted."
+              : "This test workspace keeps audio in a separate private bucket. The production library and link imports are not connected."}</p>
+            {STRICT_LINK_PREVIEW && <p><a href={CATALOG_SAMPLE_URL} target="_blank" rel="noreferrer">Vocal Sample 37 by Enlia</a>
+              {" · "}<a href="https://creativecommons.org/licenses/by/4.0/" target="_blank" rel="noreferrer">CC BY 4.0</a>
+              {" · Locally separated into four modified MP3 stems."}</p>}
+            <button type="button" className="btn-primary" onClick={async () => {
+              localUploadRef.current?.abort();
+              for (const audio of Object.values(stems.current)) {
+                audio.pause();
+                audio.removeAttribute("src");
+              }
+              setPreviewJob(null);
+              setSelectingStems(false);
+              setPickedStems([]);
+              setSavedStems([]);
+              setNowPlaying(null);
+              setResult(null);
+              setIsPlaying(false);
+              setLoading(false);
+              setImportProgress(null);
+              await signOut();
+              setAuthMode("landing");
+              navigate("/landing");
+            }}>Sign out</button>
+          </div>
+        </aside>
+      ) : (
       <div className={`library-shell ${showLibrary ? "" : "is-collapsed"}`}>
         <button
           className="library-toggle-btn"
@@ -2605,6 +2744,14 @@ export default function App() {
               </div>
             )}
 
+            {(projectError || groupError) && (
+              <div role="alert">
+                {projectError && <p>Could not load projects.</p>}
+                {groupError && <p>Could not load groups.</p>}
+                <button className="btn-primary" onClick={fetchLibrary}>Try again</button>
+              </div>
+            )}
+            {libraryPending && !projectsLoaded && <p role="status">Loading library…</p>}
             <div style={{ overflowY: "auto", flex: 1, paddingRight: "5px" }}>
               {/* GROUPS */}
               {groups.map((group) => {
@@ -2679,10 +2826,10 @@ export default function App() {
 
               {/* UNGROUPED SONGS */}
               {projects
-                .filter((p) => !p.groupId)
+                .filter((p) => !p.groupId || !groups.some((group) => group.id === p.groupId))
                 .map((p) => renderProjectRow(p))}
 
-              {projects.length === 0 && (
+              {projectsLoaded && !projectError && !libraryPending && projects.length === 0 && (
                 <div
                   style={{
                     color: "#aaa",
@@ -2698,6 +2845,7 @@ export default function App() {
           </div>
         </div>
       </div>
+      )}
 
       {/* COLUMN 2: ANALYSIS & VISUALIZATION */}
       <div className="col-analysis">
@@ -2989,6 +3137,7 @@ export default function App() {
 
         {error && (
           <div
+            role="alert"
             style={{
               background: "rgba(255,0,0,0.1)",
               color: "#ff4444",
@@ -2998,6 +3147,12 @@ export default function App() {
           >
             ⚠️ {error}
           </div>
+        )}
+
+        {canResumeImport && (
+          <button className="btn-primary" disabled={loading} onClick={() => handleYoutubeImport(true)}>
+            Resume import status
+          </button>
         )}
 
         {/* Import Section — collapses to Now Playing bar when a song is loaded */}
@@ -3033,6 +3188,15 @@ export default function App() {
               className="btn-icon"
               style={{ fontSize: 11, color: "#aaa", whiteSpace: "nowrap" }}
               onClick={() => {
+                localUploadRef.current?.abort();
+                if (localAudioUrlRef.current) URL.revokeObjectURL(localAudioUrlRef.current);
+                localAudioUrlRef.current = null;
+                for (const audio of Object.values(stems.current)) {
+                  audio.pause();
+                  audio.removeAttribute("src");
+                }
+                setIsPlaying(false);
+                setDurationReady(false);
                 setNowPlaying(null);
                 setCurrentProjectId(null);
                 setResult(null);
@@ -3090,7 +3254,31 @@ export default function App() {
                 {/* No Demucs message for quick analysis */}
               </div>
             ) : (
-              <>
+              STRICT_LINK_PREVIEW ? (
+                <form aria-label="Strict link import" onSubmit={(event) => {
+                  event.preventDefault();
+                  void handleCatalogImport();
+                }}>
+                  <label htmlFor="exact-preview-link">Paste music link</label>
+                  <input id="exact-preview-link" className="input-dark" type="url" required maxLength={512}
+                    value={urlInput} onChange={(event) => setUrlInput(event.target.value)} />
+                  <button type="submit" className="btn-primary" disabled={loading || selectingStems}>Verify and import original</button>
+                  <button type="button" className="btn-icon" disabled={loading}
+                    onClick={() => setUrlInput(CATALOG_SAMPLE_URL)}>Use approved Audius sample</button>
+                  <p>No exact match means no import. This build only has one approved Audius recording.</p>
+                </form>
+              ) : <>
+                {WORKSPACE_PREVIEW ? (
+                  <div className="mb-2">
+                    <label htmlFor="preview-mode">Analysis mode</label>
+                    <select id="preview-mode" className="input-dark" value={previewMode}
+                      onChange={(e) => setPreviewMode(e.target.value === "stems" ? "stems" : "quick")}>
+                      <option value="quick">Quick analysis</option>
+                      <option value="stems">Quick analysis + four stems</option>
+                    </select>
+                    <p>Use a test file you own, up to 20 MiB. It stays in the isolated private Preview project.</p>
+                  </div>
+                ) : (
                 <div className="flex gap-2 mb-2">
                   <input
                     type="text"
@@ -3109,12 +3297,13 @@ export default function App() {
                       color: "#ff4444",
                       borderColor: "#ff4444",
                     }}
-                    onClick={handleYoutubeImport}
+                    onClick={() => handleYoutubeImport()}
                     disabled={loading}
                   >
                     ⬇ DOWNLOAD
                   </button>
                 </div>
+                )}
                 <input
                   type="file"
                   accept="audio/*"
@@ -3126,6 +3315,7 @@ export default function App() {
                   className="btn-primary"
                   style={{ padding: "12px", width: "100%" }}
                   onClick={triggerFileInput}
+                  title="Upload audio to the configured analysis server; the original plays locally."
                   disabled={loading}
                 >
                   {loading
@@ -3134,6 +3324,42 @@ export default function App() {
                 </button>
               </>
             )}
+          </div>
+        )}
+
+        {WORKSPACE_PREVIEW && previewJob && previewJob.owner === accountId && (
+          <div className="flex gap-2" role="group" aria-label="Private preview playback">
+            <button type="button" className="btn-primary" onClick={playStoredPreviewOriginal}>Load private original</button>
+            {(STRICT_LINK_PREVIEW ? savedStems.length > 0 : previewMode === "stems") && (
+              <button type="button" className="btn-primary" onClick={refreshPreviewStems}>Load private stems</button>
+            )}
+          </div>
+        )}
+        {STRICT_LINK_PREVIEW && previewJob && previewJob.owner === accountId && (
+          <OptionalStemSelection
+            pickedStems={pickedStems}
+            savedStems={savedStems}
+            selectingStems={selectingStems}
+            onToggle={(name, checked) => {
+              setPickedStems(current => checked ? [...current,name] : current.filter(item => item !== name));
+            }}
+            onApply={() => void updateCatalogStems()}
+          />
+        )}
+        {result && nowPlaying?.artist === "Local Upload" && !currentProjectId && (
+          <p role="status">Quick analysis complete. Not saved to your library.</p>
+        )}
+        {result?.original_path && nowPlaying && (
+          <div className="flex gap-2">
+            <button type="button" className="btn-primary" disabled={isLyricsLoading}
+              onClick={() => fetchLyricsAsync(result.original_path!, currentProjectId)}>
+              Transcribe lyrics
+            </button>
+            <button type="button" className="btn-primary" disabled={isStructureLoading || !durationReady}
+              onClick={() => fetchStructureAsync({ title: nowPlaying.title, artist: nowPlaying.artist,
+                duration, filePath: result.original_path })}>
+              Analyze structure
+            </button>
           </div>
         )}
 
@@ -3310,7 +3536,10 @@ export default function App() {
             {canSeparateStems && (
               <button
                 className="btn-primary"
-                onClick={() => setShowSeparateStemsModal(true)}
+                onClick={() => {
+                  setSelectedStems(["vocals", "drums", "bass", "other"]);
+                  setShowSeparateStemsModal(true);
+                }}
                 disabled={isSeparatingStems || loading}
                 title={
                   isSeparatingStems ? "Separating stems..." : "Separate Stems"
@@ -3336,7 +3565,7 @@ export default function App() {
             <div className="mixer-grid">
               {result?.extracted_stems &&
               Object.keys(result.extracted_stems).length > 0 ? (
-                Object.keys(stems.current).filter(s => s !== "original").map((stem) => (
+                Object.keys(result.extracted_stems).filter(s => s !== "original" && Object.hasOwn(stems.current, s)).map((stem) => (
                   <div key={stem} className="mixer-channel">
                     <span
                       style={{
@@ -3568,8 +3797,8 @@ export default function App() {
               Separate Stems
             </h2>
             <p className="mb-4 text-sm text-gray-400">
-              Select which stems you'd like to extract from the track. More
-              stems will take longer to process.
+              Vocals, drums, bass and other use the four-stem model.
+              Select guitar or piano to use the six-stem model instead.
             </p>
             <div className="flex flex-wrap gap-2 mb-6">
               {DEFAULT_STEMS.map((stem) => (

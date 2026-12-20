@@ -1,11 +1,10 @@
+using Microsoft.EntityFrameworkCore;
+using Npgsql;
+using AiMusicWorkstation.Infrastructure.ExternalServices;
 using AiMusicWorkstation.Domain.Entities;
 using AiMusicWorkstation.Domain.Repositories;
 using Microsoft.AspNetCore.Mvc;
-using Microsoft.EntityFrameworkCore;
-using AiMusicWorkstation.Infrastructure.Persistence;
-using AiMusicWorkstation.Infrastructure.ExternalServices;
 using System.Text.Json;
-using Npgsql;
 using Microsoft.AspNetCore.Authorization;
 using System.Security.Claims;
 using AiMusicWorkstation.Api.Models;
@@ -34,75 +33,6 @@ public class LibraryController : ControllerBase
             return userId;
         }
         return null;
-    }
-
-    [AllowAnonymous]
-    [HttpGet("db-check")]
-    public async Task<IActionResult> DbCheck(
-        [FromServices] AiMusicWorkstationDbContext context,
-        [FromServices] PythonEngineConfig pythonConfig)
-    {
-        // ... (rest of the method remains the same)
-        string connectionString = "";
-        string sanitizedConnString = "";
-        try
-        {
-            connectionString = context.Database.GetConnectionString() ?? "";
-            sanitizedConnString = connectionString;
-            try
-            {
-                var cb = new NpgsqlConnectionStringBuilder(connectionString);
-                if (!string.IsNullOrEmpty(cb.Password)) cb.Password = "***";
-                sanitizedConnString = cb.ConnectionString;
-            }
-            catch (Exception pex)
-            {
-                sanitizedConnString = $"[Parse Error: {pex.Message}] Raw: {connectionString}";
-            }
-        }
-        catch (Exception ex)
-        {
-            sanitizedConnString = $"[GetConnectionString Error: {ex.Message}]";
-        }
-
-        try
-        {
-            var canConnect = await context.Database.CanConnectAsync();
-            var migrations = await context.Database.GetAppliedMigrationsAsync();
-            var pendingMigrations = await context.Database.GetPendingMigrationsAsync();
-
-            int projectCount = 0;
-            string tableStatus = "Unknown";
-            try
-            {
-                projectCount = await context.Projects.CountAsync();
-                tableStatus = "Exists and is accessible";
-            }
-            catch (Exception ex)
-            {
-                tableStatus = $"Error: {ex.Message}";
-            }
-
-            return Ok(new {
-                canConnect,
-                tableStatus,
-                projectCount,
-                appliedMigrations = migrations,
-                pendingMigrations = pendingMigrations,
-                connectionStringConfigured = !string.IsNullOrEmpty(connectionString),
-                sanitizedConnectionString = sanitizedConnString,
-                pythonEngineBaseUrl = pythonConfig.BaseUrl
-            });
-        }
-        catch (Exception ex)
-        {
-            return StatusCode(500, new {
-                error = ex.Message,
-                stackTrace = ex.StackTrace,
-                innerError = ex.InnerException?.Message,
-                sanitizedConnectionString = sanitizedConnString
-            });
-        }
     }
 
     [HttpGet("projects")]
@@ -213,21 +143,21 @@ public class LibraryController : ControllerBase
 
                 var project = new SongProject
                 {
-                    Id            = Guid.NewGuid().ToString(),
-                    Title         = title ?? folderName,
-                    Artist        = "Unknown Artist",
-                    Bpm           = 120,
-                    Key           = "C",
-                    StemsPath     = stemsPath,
-                    OriginalPath  = "",
-                    Duration      = TimeSpan.FromMinutes(3),
+                    Id = Guid.NewGuid().ToString(),
+                    Title = title ?? folderName,
+                    Artist = "Unknown Artist",
+                    Bpm = 120,
+                    Key = "C",
+                    StemsPath = stemsPath,
+                    OriginalPath = "",
+                    Duration = TimeSpan.FromMinutes(3),
                     TimeSignature = 4,
-                    Genre         = "Uncategorized",
-                    DateAdded     = DateTime.UtcNow,
-                    BpmSource     = DataSource.Analysis,
-                    KeySource     = DataSource.Analysis,
+                    Genre = "Uncategorized",
+                    DateAdded = DateTime.UtcNow,
+                    BpmSource = DataSource.Analysis,
+                    KeySource = DataSource.Analysis,
                     TimeSigSource = DataSource.Analysis,
-                    UserId        = userId
+                    UserId = userId
                 };
 
                 await _repository.AddAsync(project);

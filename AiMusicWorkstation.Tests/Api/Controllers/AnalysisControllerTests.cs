@@ -1,3 +1,4 @@
+using System.Text.Json;
 using System.Net;
 using System.Security.Claims;
 using AiMusicWorkstation.Api.Controllers;
@@ -7,6 +8,7 @@ using AiMusicWorkstation.Domain.Repositories;
 using AiMusicWorkstation.Infrastructure.ExternalServices;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging.Abstractions;
 using Moq;
 using Xunit;
@@ -79,6 +81,28 @@ public class AnalysisControllerTests
             Times.Once);
     }
 
+    [Theory]
+    [InlineData(false, "127.0.0.1")]
+    [InlineData(true, "192.0.2.1")]
+    public async Task GetAudio_OutsideLocalLoopback_ReturnsNotFoundWithoutAnUpstreamRequest(
+        bool localMode, string clientAddress)
+    {
+        var controller = CreateController(_ => throw new InvalidOperationException("Unexpected upstream call."));
+        controller.HttpContext.Connection.RemoteIpAddress = IPAddress.Parse(clientAddress);
+        var configuration = new ConfigurationBuilder().AddInMemoryCollection(
+            new Dictionary<string, string?> { ["LocalMode"] = localMode.ToString() }).Build();
+
+        Assert.IsType<NotFoundResult>(
+            await controller.GetAudio("track.mp3", Config, CreateFactory(controller), configuration));
+    }
+
+    private static IConfiguration LocalAudioConfiguration(AnalysisController controller)
+    {
+        controller.HttpContext.Connection.RemoteIpAddress = IPAddress.Loopback;
+        return new ConfigurationBuilder().AddInMemoryCollection(
+            new Dictionary<string, string?> { ["LocalMode"] = "true" }).Build();
+    }
+
     [Fact]
     public async Task GetAudio_ForwardsRangeAndPreservesPartialResponse()
     {
@@ -101,7 +125,7 @@ public class AnalysisControllerTests
         controller.Request.Headers.Range = "bytes=2-";
         controller.Request.Headers["If-Range"] = "\"audio-v1\"";
 
-        var result = await controller.GetAudio("track.mp3", Config, CreateFactory(controller));
+        var result = await controller.GetAudio("track.mp3", Config, CreateFactory(controller), LocalAudioConfiguration(controller));
 
         Assert.IsType<EmptyResult>(result);
         Assert.NotNull(upstreamRequest);
@@ -122,7 +146,7 @@ public class AnalysisControllerTests
     {
         var controller = CreateController(_ => AudioResponse(HttpStatusCode.OK, [0, 1, 2, 3]));
 
-        await controller.GetAudio("track.mp3", Config, CreateFactory(controller));
+        await controller.GetAudio("track.mp3", Config, CreateFactory(controller), LocalAudioConfiguration(controller));
 
         Assert.Equal(StatusCodes.Status200OK, controller.Response.StatusCode);
         Assert.Equal("audio/mpeg", controller.Response.ContentType);
@@ -138,7 +162,7 @@ public class AnalysisControllerTests
             Content = new StringContent("missing", System.Text.Encoding.UTF8, "application/json")
         });
 
-        await controller.GetAudio("missing.mp3", Config, CreateFactory(controller));
+        await controller.GetAudio("missing.mp3", Config, CreateFactory(controller), LocalAudioConfiguration(controller));
 
         Assert.Equal(StatusCodes.Status404NotFound, controller.Response.StatusCode);
         Assert.Equal("application/json; charset=utf-8", controller.Response.ContentType);
@@ -159,14 +183,135 @@ public class AnalysisControllerTests
         });
         controller.Request.Headers.Range = "bytes=100-";
 
-        var result = await controller.GetAudio("track.mp3", Config, CreateFactory(controller));
+        var result = await controller.GetAudio("track.mp3", Config, CreateFactory(controller), LocalAudioConfiguration(controller));
 
         Assert.IsType<EmptyResult>(result);
         Assert.Equal(StatusCodes.Status416RangeNotSatisfiable, controller.Response.StatusCode);
         Assert.Equal("bytes */10", controller.Response.Headers["Content-Range"]);
     }
 
-    private static readonly PythonEngineConfig Config = new() { BaseUrl = "http://python.test/" };
+    [Fact]
+    public async Task Analyze_CompleteResult_SavesForUserAndReturnsProjectId()
+    {
+        var repository = new Mock<ILibraryRepository>();
+        SongProject? saved = null;
+        repository.Setup(r => r.AddAsync(It.IsAny<SongProject>(), It.IsAny<CancellationToken>()))
+            .Callback<SongProject, CancellationToken>((project, _) => saved = project)
+            .Returns(Task.CompletedTask);
+        var controller = CreateAnalysisController(CompleteAnalysis, repository, UserId);
+
+        var result = await AnalyzeResult(controller);
+
+        Assert.NotNull(saved);
+        Assert.Equal(UserId, saved.UserId);
+        Assert.Equal("track.wav", saved.OriginalPath);
+        Assert.Equal("stems/test", saved.StemsPath);
+        Assert.Equal(105.5, saved.Bpm);
+        Assert.Equal("D minor", saved.Key);
+        Assert.Equal(TimeSpan.FromSeconds(15), saved.Duration);
+        Assert.Equal(3, saved.TimeSignature);
+        Assert.Equal("success", result.GetProperty("status").GetString());
+        Assert.Equal("saved", result.GetProperty("save_status").GetString());
+        Assert.Equal(saved.Id, result.GetProperty("project_id").GetString());
+        Assert.Equal("Dm", result.GetProperty("chords")[0].GetString());
+        repository.Verify(r => r.SaveAsync(It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [Theory]
+    [InlineData("key", "null")]
+    [InlineData("key", "\" \"")]
+    [InlineData("bpm", "null")]
+    [InlineData("bpm", "0")]
+    [InlineData("bpm", "\"bad\"")]
+    [InlineData("duration_seconds", "1e50")]
+    [InlineData("time_signature", "3.5")]
+    [InlineData("original_path", "null")]
+    public async Task Analyze_IncompleteOrInvalidResult_DoesNotSave(string property, string value)
+    {
+        var analysis = System.Text.Json.Nodes.JsonNode.Parse(CompleteAnalysis)!.AsObject();
+        analysis[property] = System.Text.Json.Nodes.JsonNode.Parse(value);
+        var repository = new Mock<ILibraryRepository>();
+        var controller = CreateAnalysisController(analysis.ToJsonString(), repository, UserId);
+
+        var result = await AnalyzeResult(controller);
+
+        Assert.Equal("success", result.GetProperty("status").GetString());
+        Assert.Equal("incomplete", result.GetProperty("save_status").GetString());
+        Assert.False(result.TryGetProperty("project_id", out _));
+        Assert.Equal(value, result.GetProperty(property).GetRawText());
+        repository.VerifyNoOtherCalls();
+    }
+
+    [Fact]
+    public async Task Analyze_MissingUser_DoesNotSave()
+    {
+        var repository = new Mock<ILibraryRepository>();
+        var controller = CreateAnalysisController(CompleteAnalysis, repository);
+
+        var result = await AnalyzeResult(controller);
+
+        Assert.Equal("not_saved", result.GetProperty("save_status").GetString());
+        Assert.False(result.TryGetProperty("project_id", out _));
+        repository.VerifyNoOtherCalls();
+    }
+
+    [Fact]
+    public async Task Analyze_DatabaseFailure_PreservesAnalysisWithoutProjectId()
+    {
+        var repository = new Mock<ILibraryRepository>();
+        repository.Setup(r => r.SaveAsync(It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new InvalidOperationException("sensitive store details"));
+        var controller = CreateAnalysisController(CompleteAnalysis, repository, UserId);
+
+        var result = await AnalyzeResult(controller);
+
+        Assert.Equal("success", result.GetProperty("status").GetString());
+        Assert.Equal("failed", result.GetProperty("save_status").GetString());
+        Assert.Equal(105.5, result.GetProperty("bpm").GetDouble());
+        Assert.False(result.TryGetProperty("project_id", out _));
+        Assert.DoesNotContain("sensitive store details", result.GetRawText());
+    }
+
+    [Fact]
+    public async Task Analyze_EngineError_PreservesErrorResponse()
+    {
+        const string engineError = """{"status":"error","message":"Analysis failed"}""";
+        var repository = new Mock<ILibraryRepository>();
+        var controller = CreateAnalysisController(engineError, repository, UserId);
+
+        var result = await AnalyzeResult(controller);
+
+        Assert.Equal(engineError, result.GetRawText());
+        repository.VerifyNoOtherCalls();
+    }
+
+    private const string CompleteAnalysis = """
+        {"status":"success","bpm":105.5,"key":"D minor","duration_seconds":15,
+         "time_signature":3,"original_path":"track.wav","stems_path":"stems/test","chords":["Dm"]}
+        """;
+
+    private static AnalysisController CreateAnalysisController(
+        string response, Mock<ILibraryRepository> repository, Guid? userId = null) =>
+        CreateController(request => request.RequestUri!.AbsolutePath switch
+        {
+            "/health" => new HttpResponseMessage(HttpStatusCode.OK),
+            "/analyze" => new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(response, System.Text.Encoding.UTF8, "application/json")
+            },
+            _ => throw new InvalidOperationException("Unexpected API call")
+        }, repository.Object, userId);
+
+    private static async Task<JsonElement> AnalyzeResult(AnalysisController controller)
+    {
+        using var audio = new MemoryStream([0, 1, 2]);
+        var file = new FormFile(audio, 0, audio.Length, "file", "track.wav");
+        var content = Assert.IsType<ContentResult>(await controller.Analyze(file));
+        using var doc = JsonDocument.Parse(content.Content!);
+        return doc.RootElement.Clone();
+    }
+
+    private static readonly PythonEngineConfig Config = new() { BaseUrl = "http://127.0.0.1:8000/" };
 
     private static AnalysisController CreateController(
         Func<HttpRequestMessage, HttpResponseMessage> responder,

@@ -1,192 +1,20 @@
-# AI Music Workstation — Deployment Instructions
+# Deploy and test
 
-> Branch: `Solution/Remodelling_To_Web` | Repo: `benji9812/Ai-Music-Workstation`
+## Day-to-day workflow
 
----
+1. Start from `dev` in a review branch, e.g. `review/optional-stems`.
+2. Run the package checks in [README](README.md) and record what was not exercised. Use an owned or rights-reviewed fixture for end-to-end testing.
+3. Commit reviewed files only with a message describing the intent. Check for private media, secrets and account-specific configuration. Do not bulk-stage a dirty checkout.
+4. Push a branch only after the release gate in [SECURITY.md](SECURITY.md) is satisfied. Open a PR explicitly targeting `dev`. A protected Vercel Preview, not a production deployment, is the URL for owner testing.
+5. The PR should link the exact Preview and describe account access, the fixture, how to start a new job, and which actions are already cached. Merge only with green checks, owner approval and verified Vercel Git target settings. Check the target whenever the Git integration changes.
 
-## 1. Local Development
+## Environments
 
-### Prerequisites
-- Python 3.11+ and ffmpeg
-- .NET 10 SDK
-- Node.js 18+ and npm
-- (Optional) Docker
+- **Local development**: run `scripts/Start-LocalWorkstation.ps1` on Windows after following [CLEAN-BETA](infra/compute/CLEAN-BETA.md). Check its parameters with `Get-Help`; do not bind Python or Vite to the network. A database migration is a separate, explicit operation.
+- **Protected Preview**: use a Vercel team session and a separate allowlisted Preview login. The [Preview runbook](infra/compute/workspace-preview/README.md) describes the exact fixture, auth gates, optional stems and the worker.
+- **Worker**: check CUDA availability and launch with an isolated token provisioned securely; use the bounded launcher. To validate local engine health without accessing the queue, run `scripts/Start-WorkspacePreviewWorker.ps1 -DryRun`. Use `-Stop` and verify shutdown after testing. No new jobs complete while the worker is off or the PC is asleep. Cached selections can be tested without another GPU run.
+- **Production**: the previous public frontend still references the retired Azure API. Do not reactivate the old App Service or VM workflows. The protected beta is not a production promotion. Before any cutover, verify real library ownership, private media, migration/backup and rollback independently.
 
-### Clone the repository
-```bash
-git clone https://github.com/benji9812/Ai-Music-Workstation.git
-cd Ai-Music-Workstation
-git checkout Solution/Remodelling_To_Web
-```
+## GitHub Actions
 
-### A. Python Backend
-```bash
-cd PythonEngine
-python -m venv venv
-source venv/bin/activate        # Windows: venv\Scripts\activate
-pip install --upgrade pip
-pip install -r requirements.txt
-
-# Create .env from the example, then fill in your API keys
-cp .env.example .env
-
-uvicorn main:app --host 0.0.0.0 --port 8000
-# Swagger UI: http://localhost:8000/docs
-```
-
-`PythonEngine/.env` must contain:
-```
-GOOGLE_API_KEY=<your Gemini API key>
-GROQ_API_KEY=<your Groq API key>
-```
-
-### B. API Gateway (.NET)
-```bash
-cd AiMusicWorkstation.Api
-dotnet restore
-dotnet build
-dotnet run
-# Scalar UI: https://localhost:7107/scalar/v1
-```
-
-For local dev with a database, use `dotnet user-secrets` (never commit real credentials):
-```bash
-cd AiMusicWorkstation.Api
-dotnet user-secrets set "ConnectionStrings:DefaultConnection" "postgresql://user:pass@host:5432/db"
-```
-
-### C. React Frontend
-```bash
-cd AiMusicWorkstation.Web
-cp .env.example .env            # edit VITE_API_URL to point to your API gateway
-npm install
-npm run dev
-# http://localhost:5173
-```
-
-`AiMusicWorkstation.Web/.env` must contain:
-```
-VITE_API_URL=http://localhost:5082
-```
-
-### Automated setup (Windows PowerShell)
-```powershell
-.\setup-all.ps1
-```
-
----
-
-## 2. Cloud Deployment
-
-### A. PythonEngine on Render (recommended free tier)
-
-1. Go to [render.com](https://render.com) → **New** → **Web Service**
-2. Connect `benji9812/Ai-Music-Workstation`
-3. Settings:
-   - **Branch**: `Solution/Remodelling_To_Web`
-   - **Root Directory**: `PythonEngine`
-   - **Runtime**: Docker
-   - **Dockerfile path**: `./Dockerfile`
-   - **Health Check Path**: `/health`
-4. **Environment Variables** (set in Render dashboard — never in git):
-   - `GOOGLE_API_KEY` = your Gemini key
-   - `GROQ_API_KEY` = your Groq key
-5. Deploy → note your URL: `https://ai-music-python-engine-XXXX.onrender.com`
-6. Verify: `https://ai-music-python-engine-XXXX.onrender.com/docs`
-
-> The `render.yaml` at the repo root pre-configures both services for Render.
-> After connecting the repo in Render, use **"Use render.yaml"** to apply it.
-
-### B. PythonEngine on Azure VM (alternative)
-
-1. Create an Ubuntu VM on Azure, open inbound port 8000
-2. SSH in, clone repo, follow the local Python setup steps above
-3. Run persistently with systemd or screen:
-   ```bash
-   nohup uvicorn main:app --host 0.0.0.0 --port 8000 &
-   ```
-4. External URL: `http://<vm-public-ip>:8000`
-
-### C. AiMusicWorkstation.Api on Render
-
-1. **New** → **Web Service** → same repo
-2. Settings:
-   - **Root Directory**: `.` (repo root)
-   - **Runtime**: Docker
-   - **Dockerfile path**: `AiMusicWorkstation.Api/Dockerfile`
-   - **Health Check Path**: `/health`
-3. **Environment Variables**:
-   - `DATABASE_URL` = your Supabase postgresql:// URI
-   - `PythonEngine__BaseUrl` = `https://ai-music-python-engine-XXXX.onrender.com/`
-4. Deploy → note your URL: `https://ai-music-api-XXXX.onrender.com`
-5. Verify: `https://ai-music-api-XXXX.onrender.com/scalar/v1`
-
-### D. AiMusicWorkstation.Api via Docker (any host)
-
-```bash
-# Build (from repo root)
-docker build -t ai-music-api -f AiMusicWorkstation.Api/Dockerfile .
-
-# Run
-docker run -p 8080:8080 \
-  -e DATABASE_URL="postgresql://user:pass@host:5432/db" \
-  -e PythonEngine__BaseUrl="https://your-python-engine.onrender.com/" \
-  ai-music-api
-```
-
-### E. React Frontend on Vercel
-
-1. Go to [vercel.com](https://vercel.com) → **New Project** → import `benji9812/Ai-Music-Workstation`
-2. Settings:
-   - **Framework Preset**: Vite
-   - **Root Directory**: `AiMusicWorkstation.Web`
-3. **Environment Variables** (in Vercel project settings):
-   - `VITE_API_URL` = `https://ai-music-api-XXXX.onrender.com`
-4. Deploy → `https://ai-music-workstation.vercel.app`
-
-> Vercel auto-deploys on every push to the configured branch.
-> No GitHub Actions step is needed for Vercel deploys.
-
----
-
-## 3. Database (Supabase)
-
-1. Create a project at [supabase.com](https://supabase.com)
-2. Copy the connection string from **Settings → Database → Connection string → URI**
-3. Supply it to the API via `DATABASE_URL` environment variable
-4. Run EF Core migrations:
-   ```bash
-   cd AiMusicWorkstation.Api
-   dotnet ef database update
-   ```
-
----
-
-## 4. Required Secrets Summary
-
-| Secret | Where to set | Description |
-|--------|-------------|-------------|
-| `GOOGLE_API_KEY` | Render/Azure env var | Google Gemini API key |
-| `GROQ_API_KEY` | Render/Azure env var | Groq Whisper API key |
-| `DATABASE_URL` | Render/Azure env var | Supabase PostgreSQL URI |
-| `PythonEngine__BaseUrl` | Render/Azure env var | URL of deployed Python backend |
-| `VITE_API_URL` | Vercel env var | URL of deployed API gateway |
-
-> All secrets are configured in the cloud dashboard — **nothing secret is ever committed to git**.
-> Use the `.env.example` files in `PythonEngine/` and `AiMusicWorkstation.Web/` as templates.
-
----
-
-## 5. GitHub Actions
-
-- **`ci.yml`**: Builds and tests the .NET solution on every push/PR to `dev`/`main`
-- **`web-deploy.yml`**: Documents the Vercel watch path (`AiMusicWorkstation.Web/**`); Vercel handles actual deploys
-
----
-
-## 6. Sharing with Teammates
-
-- Frontend (Vercel): `https://ai-music-workstation.vercel.app`
-- API docs (Scalar): `https://ai-music-api-XXXX.onrender.com/scalar/v1`
-- Python docs (Swagger): `https://ai-music-python-engine-XXXX.onrender.com/docs`
-- For local setup: share this file and `README.md`
+`ci.yml` defines .NET restore/audit/build/test, web lint/test/build, and isolated Edge/SQL tests. CI must be deliberately enabled on GitHub when the reviewed workflow is present. Vercel publishes through its Git integration, not through a duplicate GitHub workflow. The retired Azure workflow definitions and notification-only Vercel stub have been removed from the review tree; historical runs remain in GitHub.

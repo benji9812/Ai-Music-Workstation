@@ -1,3 +1,4 @@
+using System.Security.Claims;
 using AiMusicWorkstation.Infrastructure.ExternalServices;
 using AiMusicWorkstation.Infrastructure.Persistence;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
@@ -16,6 +17,10 @@ builder.Configuration.AddEnvironmentVariables();
 // Azure App Service port-binding
 var port = builder.Configuration["PORT"] ?? Environment.GetEnvironmentVariable("PORT");
 bool usesPortBinding = !string.IsNullOrWhiteSpace(port);
+bool localMode = builder.Configuration.GetValue<bool>("LocalMode");
+if (localMode && usesPortBinding)
+    throw new InvalidOperationException("LocalMode cannot bind using a shared hosting PORT.");
+
 if (usesPortBinding)
 {
     builder.WebHost.UseUrls($"http://*:{port}");
@@ -25,23 +30,45 @@ if (usesPortBinding)
 builder.Services.AddCors(options =>
 {
     options.AddPolicy("AllowWeb", policy =>
-        policy.AllowAnyOrigin()
-        .AllowAnyMethod()
-        .AllowAnyHeader());
+    {
+        if (localMode)
+            policy.WithOrigins("http://127.0.0.1:5173");
+        else
+            policy.AllowAnyOrigin();
+
+        policy.AllowAnyMethod().AllowAnyHeader();
+    });
 });
 // === ===
 
-// Authentication
+// Authentication: Preview can point to its own test project.
+var authAuthority = (builder.Configuration["Supabase:AuthAuthority"]
+    ?? "https://rsynmievakeeccdbczqy.supabase.co/auth/v1").TrimEnd('/');
+if (!Uri.TryCreate(authAuthority, UriKind.Absolute, out var authorityUri)
+    || authorityUri.Scheme != Uri.UriSchemeHttps)
+    throw new InvalidOperationException("Supabase:AuthAuthority must be an HTTPS URL.");
+
 builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
     .AddJwtBearer(options =>
     {
-        options.Authority = "https://rsynmievakeeccdbczqy.supabase.co/auth/v1";
-        options.MetadataAddress = "https://rsynmievakeeccdbczqy.supabase.co/auth/v1/.well-known/openid-configuration";
+        options.Authority = authAuthority;
+        options.MetadataAddress = authAuthority + "/.well-known/openid-configuration";
         options.RequireHttpsMetadata = true;
+        options.Events = new JwtBearerEvents
+        {
+            OnTokenValidated = context =>
+            {
+                var subject = context.Principal?.FindFirstValue(ClaimTypes.NameIdentifier)
+                    ?? context.Principal?.FindFirstValue("sub");
+                if (!Guid.TryParse(subject, out var userId) || userId == Guid.Empty)
+                    context.Fail("An authenticated user ID is required.");
+                return Task.CompletedTask;
+            }
+        };
         options.TokenValidationParameters = new TokenValidationParameters
         {
             ValidateIssuer = true,
-            ValidIssuer = "https://rsynmievakeeccdbczqy.supabase.co/auth/v1",
+            ValidIssuer = authAuthority,
             ValidateAudience = true,
             ValidAudience = "authenticated",
             ValidateLifetime = true,
@@ -62,6 +89,29 @@ if (string.IsNullOrWhiteSpace(connectionString))
 {
     throw new InvalidOperationException(
         "Database connection string not configured. Set ConnectionStrings:DefaultConnection, DATABASE_URL, or SUPABASE_CONNECTION_STRING.");
+}
+
+if (builder.Configuration.GetValue<bool>("CheckLocalDatabase"))
+{
+    if (!localMode)
+        throw new InvalidOperationException("The read-only database check is restricted to local startup.");
+
+    try
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        await using var testConnection = new NpgsqlConnection(connectionString);
+        await testConnection.OpenAsync(timeout.Token);
+        await using var ping = new NpgsqlCommand("SELECT 1", testConnection);
+        await ping.ExecuteScalarAsync(timeout.Token);
+        Console.WriteLine("Database connection verified (SELECT 1 only).");
+    }
+    catch (Exception ex)
+    {
+        var summary = ex is PostgresException pg ? pg.SqlState : ex.GetType().Name;
+        Console.Error.WriteLine($"Database connection check failed: {summary}.");
+        Environment.ExitCode = 1;
+    }
+    return;
 }
 
 builder.Services.AddDbContext<AiMusicWorkstationDbContext>(options =>
@@ -90,19 +140,12 @@ builder.Services.AddScoped<AiMusicWorkstation.Domain.Services.IProjectFileManage
 
 var app = builder.Build();
 
-// Apply pending migrations automatically on startup
-using (var scope = app.Services.CreateScope())
+// Production migrations are a separate deployment step; never run one implicitly.
+if (builder.Configuration.GetValue("Database:ApplyMigrationsOnStartup", false))
 {
-    try
-    {
-        var db = scope.ServiceProvider.GetRequiredService<AiMusicWorkstationDbContext>();
-        db.Database.Migrate();
-    }
-    catch (Exception ex)
-    {
-        var logger = scope.ServiceProvider.GetRequiredService<ILogger<Program>>();
-        logger.LogError(ex, "Failed to apply migrations on startup. Ensure the database connection string is correct and the database is accessible.");
-    }
+    using var scope = app.Services.CreateScope();
+    var database = scope.ServiceProvider.GetRequiredService<AiMusicWorkstationDbContext>().Database;
+    await database.MigrateAsync();
 }
 
 // OpenAPI + Scalar UI (gäller alla miljöer, inte bara Development)
@@ -116,7 +159,7 @@ app.MapScalarApiReference(endpointPrefix: "/scalar", options =>
 });
 
 // Pipeline
-if (!usesPortBinding)
+if (!usesPortBinding && !localMode)
 {
     app.UseHttpsRedirection();
 }

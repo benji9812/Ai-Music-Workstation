@@ -6,6 +6,8 @@ namespace AiMusicWorkstation.Infrastructure.ExternalServices;
 
 public class PythonEngineClient
 {
+    public const string CorrelationHeader = "X-Correlation-ID";
+
     private readonly HttpClient _client;
     private readonly PythonEngineManager _manager;
 
@@ -24,13 +26,21 @@ public class PythonEngineClient
         return await response.Content.ReadAsStringAsync();
     }
 
-    public async Task<string> AnalyzeQuickAsync(IFormFile file)
+    public async Task<string> AnalyzeQuickAsync(
+        IFormFile file, Guid correlationId, CancellationToken cancellationToken = default)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         if (!await _manager.EnsureRunningAsync())
             return "{\"status\":\"error\",\"message\":\"Python engine not reachable\"}";
-        using var content = await BuildMultipartAsync(file);
-        var response = await _client.PostAsync("analyze-quick", content);
-        return await response.Content.ReadAsStringAsync();
+        cancellationToken.ThrowIfCancellationRequested();
+
+        using var request = new HttpRequestMessage(HttpMethod.Post, "analyze-quick")
+        {
+            Content = await BuildMultipartAsync(file, cancellationToken)
+        };
+        request.Headers.Add(CorrelationHeader, correlationId.ToString("N"));
+        using var response = await _client.SendAsync(request, cancellationToken);
+        return await response.Content.ReadAsStringAsync(cancellationToken);
     }
 
     public async Task<string> ReAnalyzeAsync(IFormFile file)
@@ -149,12 +159,13 @@ public class PythonEngineClient
     }
 
 
-    private static async Task<MultipartFormDataContent> BuildMultipartAsync(IFormFile file)
+    private static async Task<MultipartFormDataContent> BuildMultipartAsync(
+        IFormFile file, CancellationToken cancellationToken = default)
     {
-        var content = new MultipartFormDataContent();
         await using var stream = file.OpenReadStream();
         using var ms = new MemoryStream();
-        await stream.CopyToAsync(ms);
+        await stream.CopyToAsync(ms, cancellationToken);
+        var content = new MultipartFormDataContent();
         content.Add(new ByteArrayContent(ms.ToArray()), "file", file.FileName);
         return content;
     }

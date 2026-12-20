@@ -1,0 +1,208 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import {createHash} from "node:crypto";
+import {readFile} from "node:fs/promises";
+import {stripTypeScriptTypes} from "node:module";
+const source = await readFile(new URL("./index.ts", import.meta.url), "utf8");
+const {makeHandler} = await import("data:text/javascript;base64," +
+  Buffer.from(stripTypeScriptTypes(source)).toString("base64"));
+
+const testOrigin = "https://oogttovmbltsdoysfqun.supabase.co";
+const webOrigin = "https://aimw-preview-for-tests.vercel.app";
+const workerToken = "f".repeat(64);
+const userA = "1".repeat(8) + "-1111-1111-1111-" + "1".repeat(12);
+const userB = "2".repeat(8) + "-2222-2222-2222-" + "2".repeat(12);
+const jobId = "3".repeat(8) + "-3333-3333-3333-" + "3".repeat(12);
+const leaseId = "4".repeat(8) + "-4444-4444-4444-" + "4".repeat(12);
+const job = {id: jobId, original_suffix: ".mp3", status: "running", mode: "stems",
+  uploaded_at: "2026-01-01", lease_id: leaseId};
+const config = {
+  supabaseOrigin: testOrigin, webOrigin, anonKey: "test-anon-only", roleKey: "test-role-only",
+  workerDigest: createHash("sha256").update(workerToken).digest("hex"),
+};
+const browser = (action, opts = {}) => new Request(
+  testOrigin + "/functions/v1/workspace-preview/" + action, {
+    method: opts.method ?? (opts.body ? "POST" : "GET"),
+    headers: {
+      "Origin": opts.origin ?? webOrigin, "Content-Type": "application/json",
+      "Authorization": opts.auth ?? "Bearer aa.bb.cc",
+    },
+    body: opts.body ? JSON.stringify(opts.body) : undefined,
+  },
+);
+const localWorker = (action, body, token = workerToken) => new Request(
+  testOrigin + "/functions/v1/workspace-preview/" + action, {
+    method: "POST",
+    headers: {"Authorization": "Bearer " + token, "Content-Type": "application/json"},
+    body: JSON.stringify(body),
+  },
+);
+function mockFetch(reply) {
+  return async (url, opts) => {
+    const target = new URL(url);
+    assert.equal(target.origin, testOrigin);
+    if (target.pathname === "/auth/v1/user") {
+      assert.equal(opts.headers.apikey, config.anonKey);
+      assert.notEqual(opts.headers.Authorization, "Bearer " + config.roleKey);
+      const authenticated = opts.headers.Authorization === "Bearer aa.bb.cc" ? userA : userB;
+      return Response.json({id: authenticated});
+    }
+    assert.equal(opts.headers.Authorization, "Bearer " + config.roleKey);
+    assert.equal(opts.redirect, "error");
+    return Response.json(reply(target.pathname, opts.body ? JSON.parse(opts.body) : {}, opts.headers));
+  };
+}
+
+test("CORS is exact and off-project configuration fails before credential access", async () => {
+  const never = () => assert.fail("Should not call backend");
+  const handler = makeHandler(config, never);
+  const good = await handler(browser("status", {method: "OPTIONS"}));
+  assert.equal(good.status, 204);
+  assert.equal(good.headers.get("Access-Control-Allow-Origin"), webOrigin);
+  const hostile = await handler(browser("status", {method: "OPTIONS", origin: "https://other.invalid"}));
+  assert.equal(hostile.status, 403);
+  assert.equal(hostile.headers.get("Access-Control-Allow-Origin"), null);
+  const disabled = makeHandler({...config, supabaseOrigin: "https://test-production.supabase.co"}, never);
+  assert.equal((await disabled(browser("status"))).status, 503);
+});
+
+test("prepare authenticates owner, validates size and uses non-upsert signed object", async () => {
+  const hits = [];
+  const handler = makeHandler(config, mockFetch((path, body, headers) => {
+    hits.push(path);
+    if (path.endsWith("_allowed")) return true;
+    if (path.endsWith("_prepare")) {
+      assert.deepEqual(body, {p_owner: userA, p_suffix: ".mp3", p_size: 130});
+      return {...job, status: "uploading"};
+    }
+    assert.equal(path, "/storage/v1/object/upload/sign/aimw-workspace-preview/" + jobId + "/input.mp3");
+    assert.equal(headers["x-upsert"], undefined);
+    assert.deepEqual(body, {});
+    return {url: path.replace("/storage/v1", "") + "?token=TEST-ONLY"};
+  }));
+  const r = await handler(browser("prepare", {body: {name: "demo.mp3", sizeBytes: 130, mimeType: "audio/mpeg"}}));
+  assert.equal(r.status, 200);
+  assert.deepEqual(await r.json(), {jobId, uploadUrl: testOrigin + hits.at(-1) + "?token=TEST-ONLY"});
+  const bad = await handler(browser("prepare", {body: {name: "demo.mp3", sizeBytes: 20971521, mimeType: "audio/mpeg"}}));
+  assert.equal(bad.status, 400);
+  assert.equal(hits.filter((hit) => hit.endsWith("_prepare")).length, 1);
+});
+
+test("two identities cannot request each other's private signed asset", async () => {
+  let signCount = 0;
+  const handler = makeHandler(config, mockFetch((path, body) => {
+    if (path.endsWith("_allowed")) return true;
+    if (path.endsWith("_status")) {
+      assert.equal(body.p_id, jobId);
+      return body.p_owner === userA ? job : null;
+    }
+    signCount++;
+    return {signedURL: path.replace("/storage/v1", "") + "?token=TEST-ONLY"};
+  }));
+  const unauthorized = await handler(browser("asset?jobId=" + jobId + "&kind=original", {auth: "Bearer dd.ee.ff"}));
+  assert.equal(unauthorized.status, 404);
+  assert.equal(signCount, 0);
+  const owner = await handler(browser("asset?jobId=" + jobId + "&kind=original"));
+  assert.equal(owner.status, 200);
+  assert.equal(signCount, 1);
+  assert.match((await owner.json()).url, /^https:\/\/oogttovmbltsdoysfqun\.supabase\.co\/storage\/v1\/object\/sign\//);
+});
+
+test("malformed remote signed URL and non-owner signed path are never returned", async () => {
+  for (const signedURL of [
+    "https://other.invalid/storage/v1/object/sign/aimw-workspace-preview/" + jobId + "/input.mp3?token=dummy",
+    "/object/sign/aimw-workspace-preview/" + userB + "/input.mp3?token=dummy",
+  ]) {
+    const handler = makeHandler(config, mockFetch((path) => {
+      if (path.endsWith("_allowed")) return true;
+      if (path.endsWith("_status")) return job;
+      return {signedURL};
+    }));
+    const r = await handler(browser("asset?jobId=" + jobId + "&kind=original"));
+    assert.equal(r.status, 503);
+    assert.deepEqual(await r.json(), {error: "unavailable"});
+  }
+});
+
+test("signed browser user missing from allowlist receives no lease, asset or queue operations", async () => {
+  const handler = makeHandler(config, mockFetch((path) => {
+    assert.ok(path.endsWith("_allowed"));
+    return false;
+  }));
+  const r = await handler(browser("submit", {body: {jobId, mode: "quick"}}));
+  assert.equal(r.status, 403);
+  assert.deepEqual(await r.json(), {error: "denied"});
+});
+
+test("worker's capability cannot originate in browser and job writes use exact lease", async () => {
+  const handler = makeHandler(config, mockFetch((path, body) => {
+    if (path.endsWith("_lease")) {
+      assert.deepEqual(body, {p_id: jobId, p_lease: leaseId});
+      return job;
+    }
+    if (path.endsWith("_finish")) {
+      assert.deepEqual(body, {
+        p_id: jobId,p_lease: leaseId,p_failed: false,
+        p_analysis: {durationSeconds: 8, bpm: 120, key: "C major", timeSignature: null, chords: []},
+      });
+      return {...job, status: "succeeded"};
+    }
+    assert.match(path, new RegExp(jobId + "/" + leaseId + "/(vocals|drums|bass|other)\\.mp3$"));
+    return {url: path.replace("/storage/v1", "") + "?token=TEST-ONLY"};
+  }));
+  const browserWorker = await handler(browser("claim", {body: {}, auth: "Bearer " + workerToken}));
+  assert.equal(browserWorker.status, 403);
+  const invalid = await handler(localWorker("claim", {}, "a".repeat(64)));
+  assert.equal(invalid.status, 401);
+  const upload = await handler(localWorker("upload-stems", {jobId,leaseId}));
+  assert.equal(upload.status, 200);
+  const {uploads} = await upload.json();
+  assert.deepEqual(Object.keys(uploads), ["vocals","drums","bass","other"]);
+  assert.ok(Object.values(uploads).every(({uploadUrl}) => uploadUrl.startsWith(testOrigin + "/storage/v1/")));
+  const finish = await handler(localWorker("finish", {
+    jobId,leaseId,analysis: {durationSeconds: 8, bpm: 120, key: "C major", timeSignature: null, extra: "discarded"},
+  }));
+  assert.equal(finish.status, 200);
+  assert.deepEqual(await finish.json(), {jobId,status: "succeeded"});
+});
+
+test("strict catalog rejects an unverified Spotify link before queueing, and only accepts the reviewed URL", async () => {
+  const calls = [];
+  const handler = makeHandler({...config, catalogOrigin:webOrigin}, mockFetch((path, body) => {
+    calls.push(path);
+    if (path.endsWith("_allowed")) return true;
+    if (path.endsWith("_prepare_catalog")) {
+      assert.deepEqual(body, {p_owner:userA});
+      return {...job, original_suffix:".wav", status:"queued", source_key:"audius-gJx2lqp"};
+    }
+    assert.fail("Unexpected backend call: " + path);
+  }));
+  const r = await handler(browser("catalog", {body:{url:"https://open.spotify.com/track/1o4Pf2GIMDCD7ifIM2yI77"}}));
+  assert.equal(r.status,422);
+  assert.deepEqual(await r.json(),{error:"exact_version_unverified"});
+  assert.equal(calls.filter(v=>v.endsWith("_prepare_catalog")).length,0);
+  const allow = await handler(browser("catalog", {body:{url:"https://audius.co/Enlia/enlia-free-royalty-free-vocal-sample-37-cmin-120bpm"}}));
+  assert.equal(allow.status,200);
+  assert.deepEqual(await allow.json(),{jobId,status:"queued"});
+});
+
+test("catalog claim grants only a lease and original upload; completion requires the dedicated worker RPC", async () => {
+  const catalogJob = {...job, original_suffix:".wav", uploaded_at:null, source_key:"audius-gJx2lqp"};
+  const handler = makeHandler(config, mockFetch((path, body) => {
+    if (path.endsWith("_claim")) return catalogJob;
+    if (path.endsWith("_catalog_uploaded")) {
+      assert.deepEqual(body, {p_id:jobId,p_lease:leaseId});
+      return {...catalogJob, uploaded_at:"2026-01-01"};
+    }
+    assert.equal(path, "/storage/v1/object/upload/sign/aimw-workspace-preview/"+jobId+"/input.wav");
+    return {url:path.replace("/storage/v1","")+"?token=TEST-ONLY"};
+  }));
+  const claim = await handler(localWorker("claim", {}));
+  assert.equal(claim.status,200);
+  const payload = await claim.json();
+  assert.equal(payload.sourceKey,"audius-gJx2lqp");
+  assert.equal(payload.inputUrl,undefined);
+  assert.match(payload.originalUploadUrl,/\/input\.wav\?token=/);
+  const done = await handler(localWorker("source-ready", {jobId,leaseId}));
+  assert.equal(done.status,200);
+});

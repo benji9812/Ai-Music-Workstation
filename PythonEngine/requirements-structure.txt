@@ -1,0 +1,2 @@
+# Experimental allin1 feature, validated separately on Linux before enabling.
+allin1==1.1.0

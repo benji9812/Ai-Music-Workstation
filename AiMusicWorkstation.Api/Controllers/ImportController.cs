@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using AiMusicWorkstation.Infrastructure.ExternalServices;
 using AiMusicWorkstation.Domain.Entities;
 using AiMusicWorkstation.Domain.Repositories;
@@ -341,16 +342,49 @@ public class ImportController : ControllerBase
         if (file == null || file.Length == 0)
             return BadRequest(new { status = "error", message = "No file uploaded." });
 
+        // Generate our own ID; the client may supply an unrelated or untrusted header.
+        var correlationId = Guid.NewGuid();
+        Response.Headers[PythonEngineClient.CorrelationHeader] = correlationId.ToString("N");
+        var started = Stopwatch.GetTimestamp();
+        var outcome = "gateway_error";
+
         try
         {
-            _logger.LogInformation("AnalyzeQuick: delegating to Python Engine for quick analysis.");
-            var resultJson = await _pythonClient.AnalyzeQuickAsync(file);
+            var resultJson = await _pythonClient.AnalyzeQuickAsync(
+                file, correlationId, HttpContext.RequestAborted);
+            outcome = IsSuccessfulQuickAnalysis(resultJson) ? "success" : "engine_error";
             return Content(resultJson, "application/json");
         }
-        catch (Exception ex)
+        catch (OperationCanceledException) when (HttpContext.RequestAborted.IsCancellationRequested)
         {
-            _logger.LogError(ex, "Failed to perform quick analysis.");
-            return StatusCode(500, new { status = "error", message = ex.Message });
+            outcome = "canceled";
+            throw;
+        }
+        catch (Exception)
+        {
+            return StatusCode(500, new { status = "error", message = "Quick analysis failed." });
+        }
+        finally
+        {
+            _logger.Log(outcome == "gateway_error" ? LogLevel.Error : LogLevel.Information,
+                "Quick analysis completed. CorrelationId: {CorrelationId}; ElapsedMs: {ElapsedMs}; Outcome: {Outcome}",
+                correlationId.ToString("N"), Stopwatch.GetElapsedTime(started).TotalMilliseconds, outcome);
+        }
+    }
+
+    private static bool IsSuccessfulQuickAnalysis(string payload)
+    {
+        try
+        {
+            using var json = JsonDocument.Parse(payload);
+            return json.RootElement.ValueKind == JsonValueKind.Object &&
+                   json.RootElement.TryGetProperty("status", out var status) &&
+                   status.ValueKind == JsonValueKind.String &&
+                   status.ValueEquals("success");
+        }
+        catch (JsonException)
+        {
+            return false;
         }
     }
 }

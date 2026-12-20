@@ -8,12 +8,18 @@ RUN apt-get update && apt-get install -y \
 
 WORKDIR /app
 
-COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+COPY requirements.txt requirements-constraints.txt ./
+RUN pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu torch==2.7.1 torchaudio==2.7.1 \
+    && pip install --no-cache-dir -r requirements.txt
 
-COPY . .
+COPY main.py advanced_analysis.py ./
 
-RUN mkdir -p temp_uploads separated
+ENV AMW_RUNTIME_ROOT=/var/lib/aimw
+RUN groupadd --system aimw \
+    && useradd --system --gid aimw --home-dir /home/aimw --create-home aimw \
+    && mkdir -p /var/lib/aimw \
+    && chown aimw:aimw /var/lib/aimw
+USER aimw
 
 EXPOSE 10000
 

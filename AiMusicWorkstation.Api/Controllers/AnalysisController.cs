@@ -1,8 +1,10 @@
+using System.Net;
 using AiMusicWorkstation.Infrastructure.ExternalServices;
 using AiMusicWorkstation.Domain.Entities;
 using AiMusicWorkstation.Domain.Repositories;
 using Microsoft.AspNetCore.Mvc;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.IO;
 using Microsoft.AspNetCore.Authorization;
 using System.Security.Claims;
@@ -65,52 +67,85 @@ public class AnalysisController : ControllerBase
         if (file == null)
             return BadRequest(new { status = "error", message = "File missing" });
 
-        var userId = GetUserId();
         string response = await _client.AnalyzeAsync(file);
-
+        JsonNode? parsed;
         try
         {
-            using var doc = JsonDocument.Parse(response);
-            var root = doc.RootElement;
-            if (root.TryGetProperty("status", out var statusProp) && statusProp.GetString() == "success")
+            parsed = JsonNode.Parse(response);
+        }
+        catch (JsonException)
+        {
+            return Content(response, "application/json");
+        }
+
+        if (parsed is not JsonObject result || ReadText(result, "status") != "success")
+            return Content(response, "application/json");
+
+        result.Remove("project_id");
+        var userId = GetUserId();
+        if (!userId.HasValue || userId == Guid.Empty)
+        {
+            result["save_status"] = "not_saved";
+        }
+        else if (!ReadNumber(result, "bpm", out double bpm) ||
+                 ReadText(result, "key") is not { } key ||
+                 !ReadNumber(result, "duration_seconds", out double durationSeconds) ||
+                 durationSeconds >= TimeSpan.MaxValue.TotalSeconds ||
+                 result["time_signature"] is not JsonValue signature ||
+                 !signature.TryGetValue<int>(out int timeSignature) ||
+                 timeSignature <= 0 ||
+                 ReadText(result, "original_path") is not { } originalPath)
+        {
+            result["save_status"] = "incomplete";
+        }
+        else
+        {
+            var project = new SongProject
             {
-                string title = Path.GetFileNameWithoutExtension(file.FileName);
-                string artist = "Local Upload";
-                double bpm = root.TryGetProperty("bpm", out var bpmProp) ? bpmProp.GetDouble() : 120.0;
-                string key = root.TryGetProperty("key", out var keyProp) && keyProp.ValueKind != JsonValueKind.Null ? keyProp.GetString() ?? "C" : "C";
-                string stemsPath = root.TryGetProperty("stems_path", out var stemsProp) && stemsProp.ValueKind != JsonValueKind.Null ? stemsProp.GetString() ?? "" : "";
-                int timeSig = root.TryGetProperty("time_signature", out var timeSigProp) ? timeSigProp.GetInt32() : 4;
-                double durationSeconds = root.TryGetProperty("duration_seconds", out var durationProp) ? durationProp.GetDouble() : 180.0;
+                Title = ReadText(result, "title") ?? Path.GetFileNameWithoutExtension(file.FileName),
+                Artist = ReadText(result, "artist") ?? "Local Upload",
+                Bpm = bpm,
+                Key = key,
+                StemsPath = ReadText(result, "stems_path") ?? "",
+                OriginalPath = originalPath,
+                Duration = TimeSpan.FromSeconds(durationSeconds),
+                TimeSignature = timeSignature,
+                BpmSource = DataSource.Analysis,
+                KeySource = DataSource.Analysis,
+                TimeSigSource = DataSource.Analysis,
+                UserId = userId
+            };
 
-                var project = new SongProject
-                {
-                    Id = Guid.NewGuid().ToString(),
-                    Title = title,
-                    Artist = artist,
-                    Bpm = bpm,
-                    Key = key,
-                    StemsPath = stemsPath,
-                    OriginalPath = stemsPath,
-                    Duration = TimeSpan.FromSeconds(durationSeconds),
-                    TimeSignature = timeSig,
-                    Genre = "Uncategorized",
-                    DateAdded = DateTime.Now,
-                    BpmSource = DataSource.Analysis,
-                    KeySource = DataSource.Analysis,
-                    TimeSigSource = DataSource.Analysis,
-                    UserId = userId
-                };
-
-                await _repository.AddAsync(project);
-                await _repository.SaveAsync();
+            try
+            {
+                await _repository.AddAsync(project, HttpContext.RequestAborted);
+                await _repository.SaveAsync(HttpContext.RequestAborted);
+                result["save_status"] = "saved";
+                result["project_id"] = project.Id;
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                // Exception messages can contain connection details or values from a project.
+                _logger.LogError("Could not save an analyzed project. TraceId: {TraceId}; ErrorType: {ErrorType}",
+                    HttpContext.TraceIdentifier, ex.GetType().Name);
+                result["save_status"] = "failed";
             }
         }
-        catch (Exception)
-        {
-            // Do not fail request if db saving fails
-        }
 
-        return Content(response, "application/json");
+        return Content(result.ToJsonString(), "application/json");
+    }
+
+    private static string? ReadText(JsonObject result, string name) =>
+        result[name] is JsonValue value &&
+        value.TryGetValue<string>(out string? text) &&
+        !string.IsNullOrWhiteSpace(text) ? text : null;
+
+    private static bool ReadNumber(JsonObject result, string name, out double number)
+    {
+        number = 0;
+        return result[name] is JsonValue value &&
+               value.TryGetValue<double>(out number) &&
+               double.IsFinite(number) && number > 0;
     }
 
     // POST /api/analysis/analyze-only
@@ -189,8 +224,23 @@ public class AnalysisController : ControllerBase
     // GET /api/analysis/audio/{path}
     [AllowAnonymous]
     [HttpGet("audio/{*path}")]
-    public async Task<IActionResult> GetAudio(string path, [FromServices] PythonEngineConfig config, [FromServices] IHttpClientFactory clientFactory)
+    public async Task<IActionResult> GetAudio(
+        string path,
+        [FromServices] PythonEngineConfig config,
+        [FromServices] IHttpClientFactory clientFactory,
+        [FromServices] IConfiguration configuration)
     {
+        // Legacy local player uses a native <audio> element; hosted media must use
+        // the owner-verified private asset route, not a path on the Python host.
+        if (!configuration.GetValue<bool>("LocalMode") ||
+            HttpContext.Connection.RemoteIpAddress is not { } address ||
+            !IPAddress.IsLoopback(address) ||
+            !Uri.TryCreate(config.BaseUrl, UriKind.Absolute, out var upstream) ||
+            !upstream.IsLoopback)
+        {
+            return NotFound();
+        }
+
         var client = clientFactory.CreateClient();
         using var upstreamRequest = new HttpRequestMessage(
             HttpMethod.Get,

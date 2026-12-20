@@ -1,0 +1,18 @@
+# Local clean-up and beta gate
+
+## Local setup
+
+- Web: use the CI Node 24 line; run `npm ci` in `AiMusicWorkstation.Web`, then `npm run lint`, `npm test` and `npm run build`. Keep Vite loopback-only while the upstream security update is unresolved. Do not pass an all-interface host flag for development.
+- API: .NET 10 target. Run `dotnet restore AiMusicWorkstation.slnx` followed by `dotnet test AiMusicWorkstation.slnx -c Release`. Installed dependency auditing is the same in CI. The hosted API must not serve legacy filesystem audio routes or application internals.
+- Engine: Python 3.11 and FFmpeg. For the existing local CUDA setup, first install `torch==2.7.1 torchaudio==2.7.1` from the official PyTorch CUDA 11.8 index as a separate command. For CPU use the official PyTorch CPU index instead. Then install `PythonEngine/requirements.txt` from PyPI, or `requirements-dev.txt` for tests. The constraints file pins known transitives without directly installing them. `requirements-structure.txt` is a separate, unverified optional Linux experiment, not part of quick analysis or the Preview worker.
+- No shared media path: the legacy native player is limited to loopback in explicit LocalMode. Protected Preview uses authenticated owner-filtered state and signed URLs for media. Migrations are explicit; startup auto-migration defaults off and must only be enabled deliberately in disposable environments.
+
+## Beta gate before any remote push
+
+1. Confirm exposed sessions and keys have been revoked or rotated at the issuing service. Never paste the values into an issue, report, or configuration file. Cookie exports are not consumed by the engine and are excluded from Git/Docker; removing a path from the Git index does **not** remove old commits.
+2. Review file lists and the staged/untracked diff. Never use a blanket `git add .` for the first review. Verify no personal recordings, configuration secrets, local environments or user assets enter a clean private branch/repository. Make decisions about public visibility, remote history and forks separately.
+3. Confirm Azure push workflows and Vercel Git routes on GitHub before any publish. The old Azure workflows are disabled on GitHub and removed from the review tree. Future Vercel builds for a private repo require commits GitHub maps to the Vercel Hobby team owner; verify this before switching repository visibility.
+4. Green API, Python, Edge and frontend tests from a clean checkout. Use the existing protected Preview for a rights-cleared original-only import, then add/remove stems and validate private access with two accounts. Do not point the web app to the retired Azure host.
+5. Keep the existing private Preview/prod separate. Only after a verified clean beta, plan explicit Auth/Storage ownership, quotas, expired links, worker recovery, deployment and database rollback.
+
+No new subscriptions or cloud infrastructure are needed to follow this checklist.

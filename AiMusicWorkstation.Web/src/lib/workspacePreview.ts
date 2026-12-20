@@ -1,0 +1,182 @@
+const ISOLATED_ORIGIN = "https://oogttovmbltsdoysfqun.supabase.co";
+const ENDPOINT = ISOLATED_ORIGIN + "/functions/v1/workspace-preview";
+const MAX_BYTES = 20 * 1024 * 1024;
+const ID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
+export const PREVIEW_STEMS = ["vocals", "drums", "bass", "other"] as const;
+export type PreviewStem = typeof PREVIEW_STEMS[number];
+const CORE = new Set<string>(PREVIEW_STEMS);
+
+export const WORKSPACE_PREVIEW = import.meta.env.VITE_WORKSPACE_PREVIEW_API === ENDPOINT &&
+  import.meta.env.VITE_SUPABASE_URL === ISOLATED_ORIGIN;
+
+export const STRICT_LINK_PREVIEW = WORKSPACE_PREVIEW &&
+  import.meta.env.VITE_WORKSPACE_CATALOG === "true";
+export const CATALOG_SAMPLE_URL =
+  "https://audius.co/Enlia/enlia-free-royalty-free-vocal-sample-37-cmin-120bpm";
+export const UNVERIFIED_LINK = "Exact version could not be verified. No substitute was downloaded.";
+
+export type WorkspaceMode = "quick" | "stems";
+export type PreviewAnalysis = {
+  durationSeconds: number;
+  bpm: number | null;
+  key: string | null;
+  timeSignature?: number;
+  chords?: { time: number; chord: string }[];
+};
+export type PreviewStatus = {
+  jobId: string;
+  status: "uploading" | "queued" | "running" | "succeeded" | "failed";
+  analysis?: PreviewAnalysis;
+  originalUrl?: string;
+  stems?: Record<string, string>;
+  selected?: PreviewStem[];
+  selectionStatus?: "queued" | "running" | "succeeded" | "failed" | null;
+};
+
+export function previewSignedUrl(value: unknown, writing = false): string {
+  if (typeof value !== "string") throw new Error("Missing private audio URL.");
+  const url = new URL(value);
+  const prefix = writing ? "/storage/v1/object/upload/sign/" : "/storage/v1/object/sign/";
+  if (url.origin !== ISOLATED_ORIGIN || url.username || url.password || url.hash ||
+      !url.pathname.startsWith(prefix) || !url.searchParams.get("token")) {
+    throw new Error("Invalid private audio URL.");
+  }
+  return url.href;
+}
+
+function safeInput(file: File) {
+  if (file.size < 1 || file.size > MAX_BYTES || !/\.(mp3|wav|m4a|mp4|ogg|flac|webm)$/i.test(file.name)) {
+    throw new Error("Select an MP3, WAV, M4A, MP4, OGG, FLAC or WebM file no larger than 20 MiB.");
+  }
+  return {
+    name: file.name,
+    sizeBytes: file.size,
+    mimeType: /^(audio\/[a-z0-9.+-]+|video\/(mp4|webm))$/i.test(file.type) ? file.type : "",
+  };
+}
+
+async function call<T>(path: string, token: string, signal: AbortSignal, payload?: object): Promise<T> {
+  const response = await fetch(ENDPOINT + path, {
+    method: payload ? "POST" : "GET",
+    headers: {
+      authorization: `Bearer ${token}`,
+      ...(payload ? { "content-type": "application/json" } : {}),
+    },
+    body: payload ? JSON.stringify(payload) : undefined,
+    credentials: "omit",
+    cache: "no-store",
+    redirect: "error",
+    signal: AbortSignal.any([signal, AbortSignal.timeout(15000)]),
+  });
+  if (response.status === 422 && (path === "/catalog" || path === "/catalog-import")) throw new Error(UNVERIFIED_LINK);
+  if (response.status === 401 || response.status === 403) throw new Error("Sign in with an approved Preview account.");
+  if (response.status === 409 || response.status === 429) throw new Error("Preview queue is full or the job has already moved on.");
+  if (!response.ok) throw new Error(`The Preview API returned HTTP ${response.status}.`);
+  return response.json();
+}
+
+function delay(ms: number, signal: AbortSignal) {
+  return new Promise<void>((resolve, reject) => {
+    signal.throwIfAborted();
+    const stop = () => {
+      clearTimeout(timer);
+      reject(signal.reason);
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", stop);
+      resolve();
+    }, ms);
+    signal.addEventListener("abort", stop, { once: true });
+  });
+}
+
+export async function readPreviewStatus(jobId: string, token: string, signal: AbortSignal, split = false): Promise<PreviewStatus> {
+  if (!ID.test(jobId)) throw new Error("Invalid Preview job.");
+  const data = await call<PreviewStatus>(`/${split ? "split-status" : "status"}?jobId=${encodeURIComponent(jobId)}`, token, signal);
+  if (!data || data.jobId !== jobId) throw new Error("Unexpected Preview job.");
+  if (data.originalUrl) data.originalUrl = previewSignedUrl(data.originalUrl);
+  if (data.stems) {
+    const valid: Record<string, string> = {};
+    for (const [stem, url] of Object.entries(data.stems)) {
+      if (!CORE.has(stem)) throw new Error("Unexpected stem returned.");
+      valid[stem] = previewSignedUrl(url);
+    }
+    data.stems = valid;
+  }
+  if (split && (!Array.isArray(data.selected) || data.selected.length !== Object.keys(data.stems ?? {}).length ||
+      new Set(data.selected).size !== data.selected.length ||
+      data.selected.some(name => !CORE.has(name) || !data.stems?.[name]))) throw new Error("Invalid track selection.");
+  return data;
+}
+
+export async function selectPreviewStems(jobId: string, selected: PreviewStem[], token: string, signal: AbortSignal) {
+  if (!ID.test(jobId) || selected.some(name => !CORE.has(name)) || new Set(selected).size !== selected.length)
+    throw new Error("Invalid track selection.");
+  const {pending} = await call<{pending:boolean}>("/select-stems",token,signal,{jobId,stems:selected});
+  if (typeof pending !== "boolean") throw new Error("Unexpected selection response.");
+  const wait = AbortSignal.any([signal, AbortSignal.timeout(10 * 60 * 1000)]);
+  while (!wait.aborted) {
+    const data = await readPreviewStatus(jobId, token, wait, true);
+    if (!pending || data.selectionStatus === "succeeded") return data;
+    if (data.selectionStatus === "failed") throw new Error("Separation could not finish. The original and previous tracks are still available.");
+    await delay(2500,wait);
+  }
+  throw new Error("Separation is still waiting for the PC worker.");
+}
+
+export async function runWorkspacePreview(
+  file: File,
+  mode: WorkspaceMode,
+  token: string,
+  signal: AbortSignal,
+  onProgress: (stage: string) => void,
+): Promise<PreviewStatus> {
+  const input = safeInput(file);
+  onProgress("Preparing private upload…");
+  const { jobId, uploadUrl } = await call<{ jobId: string; uploadUrl: string }>("/prepare", token, signal, input);
+  if (!ID.test(jobId)) throw new Error("Unexpected Preview job.");
+  const form = new FormData();
+  form.append("cacheControl", "0");
+  form.append("", file);
+  onProgress("Uploading to private Preview storage…");
+  const put = await fetch(previewSignedUrl(uploadUrl, true), {
+    method: "PUT", body: form, credentials: "omit", redirect: "error",
+    signal: AbortSignal.any([signal, AbortSignal.timeout(120000)]),
+  });
+  if (!put.ok) throw new Error(`Private upload failed (HTTP ${put.status}).`);
+  await call("/submit", token, signal, { jobId, mode });
+  return waitForPreview(jobId, mode, token, signal, onProgress);
+}
+
+export async function runCatalogPreview(
+  link: string, token: string, signal: AbortSignal, onProgress: (stage: string) => void,
+): Promise<PreviewStatus> {
+  const clean = link.trim();
+  if (clean.length === 0 || clean.length > 512) throw new Error(UNVERIFIED_LINK);
+  onProgress("Checking the exact source. No substitute will be used.");
+  const { jobId } = await call<{ jobId: string }>("/catalog-import", token, signal, {url: clean});
+  if (!ID.test(jobId)) throw new Error("Unexpected Preview job.");
+  return waitForPreview(jobId, "quick", token, signal, onProgress, true);
+}
+
+async function waitForPreview(
+  jobId: string, mode: WorkspaceMode, token: string, signal: AbortSignal,
+  onProgress: (stage: string) => void, split = false,
+): Promise<PreviewStatus> {
+  const wait = AbortSignal.any([signal, AbortSignal.timeout(10 * 60 * 1000)]);
+  while (!wait.aborted) {
+    const data = await readPreviewStatus(jobId, token, wait, split);
+    if (data.status === "failed") throw new Error("The Preview worker could not finish this analysis.");
+    if (data.status === "succeeded") {
+      const a = data.analysis;
+      if (!a || !Number.isFinite(a.durationSeconds) || a.durationSeconds <= 0 ||
+          (mode === "stems" && Object.keys(data.stems ?? {}).length !== 4)) {
+        throw new Error("The worker returned an incomplete result.");
+      }
+      return data;
+    }
+    onProgress(data.status === "running" ? "The worker is processing your file…" : "Waiting for the PC worker…");
+    await delay(2500, wait);
+  }
+  throw new Error("Analysis is still unavailable. The PC may be asleep or the worker was interrupted.");
+}

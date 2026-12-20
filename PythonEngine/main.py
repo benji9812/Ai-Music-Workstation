@@ -1,8 +1,10 @@
+import asyncio
 import json
 import os
 import re
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import traceback
@@ -37,6 +39,7 @@ from fastapi import (
     FastAPI,
     File,
     HTTPException,
+    Request,
     UploadFile,
 )
 from fastapi.middleware.cors import CORSMiddleware
@@ -51,14 +54,20 @@ BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(dotenv_path=BASE_DIR.parent / ".env")
 load_dotenv(dotenv_path=BASE_DIR / ".env")
 
-UPLOAD_DIR = os.path.join(BASE_DIR, "temp_uploads")
-OUT_DIR = os.path.join(BASE_DIR, "separated")
+_runtime_root = os.getenv("AMW_RUNTIME_ROOT")
+RUNTIME_ROOT = Path(_runtime_root).expanduser().resolve() if _runtime_root else BASE_DIR
+UPLOAD_DIR = os.path.join(RUNTIME_ROOT, "temp_uploads")
+OUT_DIR = os.path.join(RUNTIME_ROOT, "separated")
 os.makedirs(UPLOAD_DIR, exist_ok=True)
 os.makedirs(OUT_DIR, exist_ok=True)
 os.environ["PATH"] += os.pathsep + str(BASE_DIR)
 
 NOTES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "Bb", "B"]
 DEMUCS_MODEL = "htdemucs_6s"
+DEMUCS_CORE_MODEL = "htdemucs"
+DEMUCS_CORE_STEMS = ("vocals", "drums", "bass", "other")
+DEMUCS_ALL_STEMS = (*DEMUCS_CORE_STEMS, "guitar", "piano")
+DEMUCS_LOCK = threading.Lock()
 DEMUCS_TIMEOUT_SECONDS = 900
 TARGET_AUDIO_SR = 44100
 
@@ -106,6 +115,24 @@ async def lifespan(app: FastAPI):  # pyright: ignore[reportUnusedParameter]
 
 
 app = FastAPI(title="AI Music Engine", lifespan=lifespan)
+if os.getenv("AMW_LOCAL_ENGINE_ONLY") == "1":
+    from starlette.middleware.trustedhost import TrustedHostMiddleware
+    from starlette.responses import JSONResponse
+
+    app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost"])
+
+    @app.middleware("http")
+    async def require_local_gateway(request: Request, call_next):
+        if (
+            request.headers.get("origin")
+            or request.headers.get("sec-fetch-site") == "cross-site"
+        ):
+            return JSONResponse(
+                {"detail": "Use the local Workstation gateway."}, status_code=403
+            )
+        return await call_next(request)
+
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=origins,
@@ -298,21 +325,6 @@ async def health():
     return {"status": "ok"}
 
 
-@app.get("/debug/env")
-async def debug_env():
-    return {
-        "status": "ok",
-        "google_api_key_present": bool(os.getenv("GOOGLE_API_KEY")),
-        "groq_api_key_present": bool(os.getenv("GROQ_API_KEY")),
-        "base_dir": str(BASE_DIR),
-        "upload_dir_exists": os.path.exists(UPLOAD_DIR),
-        "out_dir_exists": os.path.exists(OUT_DIR),
-        "audio_load_sr": AUDIO_LOAD_SR,
-        "audio_analyze_duration": AUDIO_ANALYZE_DURATION,
-        "audio_chords_duration": AUDIO_CHORDS_DURATION,
-    }
-
-
 @lru_cache(maxsize=1)
 def get_gemini_client():
     from google import genai as google_genai
@@ -431,6 +443,8 @@ def detect_bpm_robust(y, sr):
         bpm = float(np.atleast_1d(t)[0])
     else:
         bpm = float(np.median(bpms))
+    if not np.isfinite(bpm) or bpm <= 0:
+        return None
     while bpm > 140:
         bpm /= 2
     while bpm < 60:
@@ -439,6 +453,8 @@ def detect_bpm_robust(y, sr):
 
 
 def detect_time_signature(y, sr, bpm):
+    if bpm is None:
+        return None
     try:
         hop_length = 512
         onset_env = librosa.onset.onset_strength(y=y, sr=sr, hop_length=hop_length)
@@ -459,7 +475,14 @@ def detect_time_signature(y, sr, bpm):
         return 4
 
 
-def detect_key(file_path: str):
+def compute_librosa_chroma(y, sr):
+    harmonic = librosa.effects.harmonic(y, margin=4)
+    return librosa.feature.chroma_cqt(
+        y=harmonic, sr=sr, hop_length=512, bins_per_octave=36
+    )
+
+
+def detect_key(file_path: str, shared_chroma=None):
     """Detect key/scale using Essentia KeyExtractor."""
     if ESSENTIA_AVAILABLE:
         try:
@@ -476,9 +499,11 @@ def detect_key(file_path: str):
 
     # Fallback to librosa if essentia is unavailable or fails
     try:
-        y, sr = librosa.load(file_path, sr=22050, mono=True)
-        y_harmonic = librosa.effects.harmonic(y, margin=4)
-        chroma = librosa.feature.chroma_cqt(y=y_harmonic, sr=sr)
+        if shared_chroma is None:
+            y, sr = librosa.load(file_path, sr=22050, mono=True)
+            chroma = compute_librosa_chroma(y, sr)
+        else:
+            chroma = shared_chroma()
         chroma_avg = np.mean(chroma, axis=1)
         major_profile = [
             6.35,
@@ -516,6 +541,8 @@ def detect_key(file_path: str):
 
         major_corrs = correlations(major_profile)
         minor_corrs = correlations(minor_profile)
+        if not np.all(np.isfinite(major_corrs + minor_corrs)):
+            return None
         if max(major_corrs) > max(minor_corrs):
             res = NOTES[np.argmax(major_corrs)] + " major"
         else:
@@ -523,10 +550,10 @@ def detect_key(file_path: str):
         return res
     except Exception as e2:
         log_step(f"⚠️ Librosa fallback also failed: {e2}")
-        return "C major"
+        return None
 
 
-def get_chords(file_path: str):
+def get_chords(file_path: str, shared_chroma=None):
     """Detect chords using Essentia."""
     if ESSENTIA_AVAILABLE:
         try:
@@ -576,11 +603,12 @@ def get_chords(file_path: str):
 
     # Fallback to current librosa-based logic
     try:
-        y, sr = librosa.load(file_path, sr=22050, mono=True)
-        y_harmonic = librosa.effects.harmonic(y, margin=4)
-        chroma = librosa.feature.chroma_cqt(
-            y=y_harmonic, sr=sr, hop_length=512, bins_per_octave=36
-        )
+        sr = 22050
+        if shared_chroma is None:
+            y, sr = librosa.load(file_path, sr=sr, mono=True)
+            chroma = compute_librosa_chroma(y, sr)
+        else:
+            chroma = shared_chroma()
 
         def classify_chord(c):
             best_score = -1
@@ -613,136 +641,204 @@ def get_chords(file_path: str):
         return []
 
 
+def demucs_local_cli_options():
+    device = os.getenv("AMW_DEMUCS_DEVICE")
+    segment = os.getenv("AMW_DEMUCS_SEGMENT")
+    shifts = os.getenv("AMW_DEMUCS_SHIFTS")
+    options = []
+    if device is not None:
+        if device not in {"cpu", "cuda"}:
+            raise ValueError("AMW_DEMUCS_DEVICE must be cpu or cuda.")
+        options.extend(["--device", device])
+    for name, value, flag, low, high in [
+        ("AMW_DEMUCS_SEGMENT", segment, "--segment", 1, 7),
+        ("AMW_DEMUCS_SHIFTS", shifts, "--shifts", 0, 10),
+    ]:
+        if value is not None:
+            if len(value) > 2 or not re.fullmatch(r"[0-9]+", value):
+                raise ValueError(
+                    f"{name} must be a whole number between {low} and {high}."
+                )
+            number = int(value)
+            if not low <= number <= high:
+                raise ValueError(f"{name} must be between {low} and {high}.")
+            options.extend([flag, str(number)])
+    return options
+
+
+def stem_audio_url(path: str) -> str:
+    return "/audio/" + Path(path).relative_to(OUT_DIR).as_posix()
+
+
 def run_demucs(
     file_path: str,
     stems_to_extract: Optional[List[str]] = None,
     job_id: Optional[str] = None,
 ):
-    cmd = [
-        sys.executable,
-        "-m",
-        "demucs",
-        "-n",
-        DEMUCS_MODEL,
-        "--mp3",
-        "-o",
-        OUT_DIR,
-    ]
+    want_stems = list(dict.fromkeys(stems_to_extract or DEMUCS_ALL_STEMS))
+    if not set(want_stems).issubset(DEMUCS_ALL_STEMS):
+        raise ValueError("Unsupported stem selection.")
+    model = DEMUCS_MODEL
+    if stems_to_extract and set(want_stems).issubset(DEMUCS_CORE_STEMS):
+        model = DEMUCS_CORE_MODEL
+    cli_options = demucs_local_cli_options()
 
-    # Use --two-stems ONLY if exactly 1 stem is selected
-    if stems_to_extract and len(stems_to_extract) == 1:
-        cmd.extend(["--two-stems", stems_to_extract[0]])
-    # For htdemucs_6s, we run without stems-filter if more than 1 (or all) stems requested.
-    # The --stems flag is invalid and has been removed.
+    if job_id:
+        job_update(job_id, "Waiting for the local stem separator...")
+    if not DEMUCS_LOCK.acquire(timeout=DEMUCS_TIMEOUT_SECONDS):
+        raise RuntimeError("The stem separator is busy. Please try again.")
+    try:
+        # Keep new or incomplete files off the served path until the child succeeds.
+        # A separate directory also prevents a narrow selection from deleting older outputs.
+        output_dir = Path(OUT_DIR)
+        output_dir.mkdir(parents=True, exist_ok=True)
+        folder_name = Path(file_path).stem
+        with tempfile.TemporaryDirectory(
+            prefix="amw-demucs-", dir=output_dir.parent
+        ) as stage:
+            # Preview subsets: avoid encoding unused stems and double-encoding chosen ones.
+            pcm_stage = os.getenv("AMW_LOCAL_ENGINE_ONLY") == "1" and len(
+                want_stems
+            ) < len(DEMUCS_CORE_STEMS)
+            cmd = [
+                sys.executable,
+                "-m",
+                "demucs",
+                "-n",
+                model,
+                *([] if pcm_stage else ["--mp3"]),
+                "-o",
+                stage,
+                *cli_options,
+                "--",
+                os.path.abspath(file_path),
+            ]
+            if job_id:
+                job_update(job_id, "Separating stems (Demucs)...")
+            started = time.perf_counter()
+            try:
+                completed = subprocess.run(
+                    cmd,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=DEMUCS_TIMEOUT_SECONDS,
+                    check=False,
+                )
+            except subprocess.TimeoutExpired:
+                raise RuntimeError("Stem separation timed out.") from None
+            if completed.returncode != 0:
+                raise RuntimeError(f"Demucs exited with code {completed.returncode}.")
+            log_step(f"Demucs {model} finished in {time.perf_counter() - started:.2f}s")
 
-    cmd.append(file_path)
-    log_step(f"🎚️ Running Demucs: {' '.join(cmd)}")
-    start = now()
+            staged_folder = Path(stage, model, folder_name)
+            suffix = ".wav" if pcm_stage else ".mp3"
+            staged_files = {
+                stem: staged_folder / f"{stem}{suffix}" for stem in want_stems
+            }
+            if not all(
+                path.is_file() and path.stat().st_size > 0
+                for path in staged_files.values()
+            ):
+                raise RuntimeError("Demucs did not produce all requested stems.")
 
-    process = subprocess.Popen(
-        cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1
-    )
-
-    stderr_lines = []
-    assert process.stdout is not None
-    for line in process.stdout:
-        line = line.rstrip()
-        stderr_lines.append(line)
-        log_step(line)
-        # Parse tqdm progress: looks like " 45%|████ | 86.8/193.0 [...]"
-        pct_match = re.search(r"(\d{1,3})%\|", line)
-        if pct_match and job_id:
-            pct = int(pct_match.group(1))
-            job_update(job_id, f"🎚️ Separating stems... {pct}%", progress=pct)
-
-    process.wait(timeout=DEMUCS_TIMEOUT_SECONDS)
-    if process.returncode != 0:
-        raise subprocess.CalledProcessError(
-            process.returncode, cmd, "\n".join(stderr_lines)
-        )
-
-    log_step(f"✅ Demucs finished in {elapsed(start)}s")
-    folder_name = os.path.splitext(os.path.basename(file_path))[0]
-    stems_output_dir = os.path.join(OUT_DIR, DEMUCS_MODEL, folder_name)
-
-    extracted_stems = {}
-
-    # Define what we actually WANT to return
-    want_stems = (
-        stems_to_extract
-        if stems_to_extract
-        else ["vocals", "drums", "bass", "other", "guitar", "piano"]
-    )
-
-    if os.path.isdir(stems_output_dir):
-        # First, find and resample all files we want
-        for stem_name in want_stems:
-            stem_file_name = f"{stem_name}.mp3"
-            stem_path = os.path.join(stems_output_dir, stem_file_name)
-            if os.path.isfile(stem_path):
-                resample_mp3_to_target_sr(stem_path)
-                extracted_stems[stem_name] = stem_path
+            if pcm_stage:
+                for stem, path in staged_files.items():
+                    encoded = path.with_suffix(".mp3")
+                    proc = subprocess.run(
+                        [
+                            "ffmpeg",
+                            "-nostdin",
+                            "-v",
+                            "error",
+                            "-i",
+                            str(path),
+                            "-ar",
+                            str(TARGET_AUDIO_SR),
+                            "-ac",
+                            "2",
+                            "-codec:a",
+                            "libmp3lame",
+                            "-q:a",
+                            "2",
+                            str(encoded),
+                        ],
+                        stdin=subprocess.DEVNULL,
+                        capture_output=True,
+                        timeout=120,
+                    )
+                    if (
+                        proc.returncode
+                        or not encoded.is_file()
+                        or not encoded.stat().st_size
+                    ):
+                        raise RuntimeError("Selected stem could not be encoded.")
+                    staged_files[stem] = encoded
             else:
-                log_step(f"⚠️ Warning: Expected stem file not found: {stem_path}")
-
-        # Second, if we had a specific list, delete anything else in that folder
-        if stems_to_extract:
-            for filename in os.listdir(stems_output_dir):
-                stem_name = os.path.splitext(filename)[0]
-                if stem_name not in want_stems:
-                    cleanup_file(os.path.join(stems_output_dir, filename))
-
-    if not extracted_stems:
-        raise RuntimeError("No stems were extracted by Demucs. Check logs for errors.")
-
-    return extracted_stems
+                for path in staged_files.values():
+                    resample_mp3_to_target_sr(str(path))
+            final_folder = output_dir / model / folder_name
+            final_folder.mkdir(parents=True, exist_ok=True)
+            result = {}
+            for stem, path in staged_files.items():
+                target = final_folder / path.name
+                os.replace(path, target)
+                result[stem] = str(target)
+            return result
+    finally:
+        DEMUCS_LOCK.release()
 
 
 @app.post("/analyze-quick")
-async def analyze_quick(file: UploadFile = File(...)):
-    total_start = now()
+async def analyze_quick(request: Request, file: UploadFile = File(...)):
+    started = time.perf_counter()
     file_path = None
+    outcome = "error"
+    forwarded = request.headers.get("X-Correlation-ID", "")
+    correlation_id = (
+        forwarded if re.fullmatch(r"[a-f0-9]{32}", forwarded) else uuid.uuid4().hex
+    )
     try:
         ensure_runtime_dirs()
         if not file.filename:
             raise HTTPException(status_code=400, detail="No file was sent.")
-        log_step("📥 /analyze-quick request received")
         safe_filename = sanitize_filename(file.filename)
-        file_path = os.path.join(UPLOAD_DIR, safe_filename)
-        # Limit file size to prevent OOM in cloud
-        contents = await file.read()
-        if len(contents) > 6 * 1024 * 1024:
-            log_step("❌ File too large for analyze-only (max 6MB)")
-            raise HTTPException(
-                status_code=413,
-                detail="File too large (max 6MB allowed on free hosting).",
+        extension = Path(safe_filename).suffix
+        file_path = os.path.join(UPLOAD_DIR, f"upload_{uuid.uuid4().hex}{extension}")
+        try:
+            max_upload_mib = min(
+                20, max(1, int(os.getenv("AIMW_QUICK_UPLOAD_MAX_MIB", "6")))
             )
-        with open(file_path, "wb") as f:
-            f.write(contents)
-        log_step(f"💾 File saved: {file_path} ({elapsed(total_start)}s)")
-        load_start = now()
+        except ValueError:
+            max_upload_mib = 6
+        max_upload_bytes = max_upload_mib * 1024 * 1024
+        contents = await file.read(max_upload_bytes + 1)
+        if len(contents) > max_upload_bytes:
+            raise HTTPException(
+                status_code=413, detail=f"File too large (max {max_upload_mib} MiB)."
+            )
+        with open(file_path, "wb") as target:
+            target.write(contents)
         y_audio, sr = librosa.load(
             file_path,
             sr=AUDIO_LOAD_SR,
             mono=AUDIO_LOAD_MONO,
             duration=AUDIO_ANALYZE_DURATION,
         )
-        log_step(
-            f"🎵 Audio loaded ({elapsed(load_start)}s), samples={len(y_audio)}, sr={sr}"
-        )
-        bpm_start = now()
+
+        @lru_cache(maxsize=1)
+        def shared_chroma():
+            if sr == 22050 and AUDIO_LOAD_MONO and AUDIO_ANALYZE_DURATION is None:
+                return compute_librosa_chroma(y_audio, sr)
+            full_audio, full_sr = librosa.load(file_path, sr=22050, mono=True)
+            return compute_librosa_chroma(full_audio, full_sr)
+
         bpm = detect_bpm_robust(y_audio, sr)
         time_signature = detect_time_signature(y_audio, sr, bpm)
-        log_step(
-            f"🥁 BPM: {bpm}, Time Signature: {time_signature}/4 ({elapsed(bpm_start)}s)"
-        )
-        key_start = now()
-        key = detect_key(file_path)
-        log_step(f"🎹 Key: {key} ({elapsed(key_start)}s)")
-        chords_start = now()
-        chords = get_chords(file_path)
-        log_step(f"🎸 Chords: {len(chords)} detected ({elapsed(chords_start)}s)")
-        log_step(f"✅ /analyze-quick finished in {elapsed(total_start)}s")
+        key = detect_key(file_path, shared_chroma)
+        chords = get_chords(file_path, shared_chroma)
+        audio_duration = float(librosa.get_duration(path=file_path))
+        outcome = "success"
         return {
             "status": "success",
             "bpm": bpm,
@@ -752,21 +848,27 @@ async def analyze_quick(file: UploadFile = File(...)):
             "lyrics": [],
             "stems_path": "",
             "original_path": os.path.basename(file_path),
-            "duration_seconds": elapsed(total_start),
+            "duration_seconds": audio_duration,
+            "analysis_time_seconds": round(time.perf_counter() - started, 3),
             "analysis_window_seconds": AUDIO_ANALYZE_DURATION,
         }
-    except HTTPException:
+    except HTTPException as error:
+        outcome = "invalid_input" if error.status_code < 500 else "error"
         raise
-    except Exception as e:
-        print("\n============== Traceback ==============")
-        print(traceback.format_exc())
-        print("============== End Traceback ==============")
-        raise HTTPException(status_code=500, detail=f"Analyze-only failed: {str(e)}")
+    except Exception:
+        raise HTTPException(status_code=500, detail="Quick analysis failed.") from None
     finally:
+        if outcome != "success" and file_path and os.path.isfile(file_path):
+            try:
+                os.unlink(file_path)
+            except OSError:
+                pass
         try:
             await file.close()
-        except Exception:
-            pass
+        finally:
+            log_step(
+                f"quick_analysis correlation_id={correlation_id} outcome={outcome} elapsed_ms={round((time.perf_counter() - started) * 1000)}"
+            )
 
 
 @app.post("/analyze")
@@ -814,7 +916,7 @@ async def analyze(
         log_step(f"🎸 Chords: {len(chords)} detected")
 
         demucs_start = now()
-        extracted_stems = run_demucs(file_path)
+        extracted_stems = await asyncio.to_thread(run_demucs, file_path)
         stems_folder = (
             os.path.dirname(list(extracted_stems.values())[0])
             if extracted_stems
@@ -849,8 +951,7 @@ async def analyze(
             "lyrics": lyrics,
             "stems_path": stems_folder or "",
             "extracted_stems": {
-                stem: f"/audio/{os.path.relpath(path, OUT_DIR)}"
-                for stem, path in extracted_stems.items()
+                stem: stem_audio_url(path) for stem, path in extracted_stems.items()
             },
             "original_path": os.path.basename(file_path),
             "duration_seconds": audio_duration,
@@ -904,20 +1005,26 @@ async def separate_stems(request_data: SeparateStemsRequest):
             log_step(f"❌ 400 Bad Request: {detail}")
             raise HTTPException(status_code=400, detail=detail)
 
+        if not set(stems_list).issubset(DEMUCS_ALL_STEMS):
+            raise HTTPException(status_code=400, detail="Unsupported stem selection.")
+
         audio_file_path = resolve_uploaded_audio_path(request_data.file_path)
 
-        log_step(f"📥 /separate-stems: Resolving stored upload: {request_data.file_path}")
+        log_step(
+            f"📥 /separate-stems: Resolving stored upload: {request_data.file_path}"
+        )
         if not audio_file_path:
             detail = "Uploaded audio file was not found."
             log_step(f"❌ 404 Not Found: {detail}")
             raise HTTPException(status_code=404, detail=detail)
 
         log_step(f"🎚️ Initiating stem separation for: {', '.join(stems_list)}")
-        extracted_stems = run_demucs(audio_file_path, stems_to_extract=stems_list)
+        extracted_stems = await asyncio.to_thread(
+            run_demucs, audio_file_path, stems_to_extract=stems_list
+        )
 
         result_stems_urls = {
-            stem: f"/audio/{os.path.relpath(path, OUT_DIR)}"
-            for stem, path in extracted_stems.items()
+            stem: stem_audio_url(path) for stem, path in extracted_stems.items()
         }
 
         log_step(f"✅ /separate-stems finished in {elapsed(total_start)}s")
@@ -966,7 +1073,6 @@ async def structure(request: StructureRequest):
 
     # 1. Try allin1 (Local ML)
     if ALLIN1_AVAILABLE and actual_path:
-
         if os.path.exists(actual_path) and os.path.isfile(actual_path):
             try:
                 log_step(f"🧠 Running allin1 analysis on: {actual_path}")
@@ -1031,7 +1137,7 @@ async def structure(request: StructureRequest):
                 'Return a JSON array: [{"label": "...", "start": 0.0, "end": 10.0}, ...]\n'
                 "Only return valid JSON, no extra text."
             )
-            
+
             contents = [prompt]
             gemini_file = None
             if actual_path and os.path.exists(actual_path):
@@ -1044,7 +1150,7 @@ async def structure(request: StructureRequest):
                 contents=contents,
                 config={"max_output_tokens": 8192},
             )
-            
+
             if gemini_file:
                 try:
                     gemini.files.delete(name=gemini_file.name)
@@ -1228,7 +1334,6 @@ async def import_url(request: ImportUrlRequest):
         else:
             # Try to get title from YouTube URL
             try:
-                cookies_path = os.path.join(BASE_DIR, "cookies.txt")
                 info_cmd = [
                     sys.executable,
                     "-m",
@@ -1236,12 +1341,6 @@ async def import_url(request: ImportUrlRequest):
                     "--get-title",
                     "--no-playlist",
                 ]
-                if os.path.exists(cookies_path):
-                    cookies_age_days = (
-                        time.time() - os.path.getmtime(cookies_path)
-                    ) / 86400
-                    if cookies_age_days < 7:
-                        info_cmd.extend(["--cookies", cookies_path])
                 info_cmd.append(url)
 
                 title_result = subprocess.run(
@@ -1266,7 +1365,7 @@ async def import_url(request: ImportUrlRequest):
         unique_id = uuid.uuid4().hex[:8]
         output_template = os.path.join(UPLOAD_DIR, f"dl_{unique_id}.%(ext)s")
 
-        def build_yt_dlp_cmd(target: str, use_cookies: bool = True) -> list:
+        def build_yt_dlp_cmd(target: str) -> list[str]:
             base = [
                 sys.executable,
                 "-m",
@@ -1284,17 +1383,6 @@ async def import_url(request: ImportUrlRequest):
                 "-o",
                 output_template,
             ]
-            if use_cookies:
-                cookies_path = os.path.join(BASE_DIR, "cookies.txt")
-                if os.path.exists(cookies_path):
-                    cookies_age_days = (
-                        time.time() - os.path.getmtime(cookies_path)
-                    ) / 86400
-                    if cookies_age_days < 7:
-                        base.extend(["--cookies", cookies_path])
-                        log_step(
-                            f"🍪 Using cookies.txt (age: {cookies_age_days:.1f} days)"
-                        )
             base.append(target)
             return base
 
@@ -1305,7 +1393,7 @@ async def import_url(request: ImportUrlRequest):
             # SoundCloud search — no bot detection on datacenter IPs, no auth needed
             sc_target = f"scsearch1:{spotify_query}"
             log_step(f"🎵 Searching SoundCloud: {spotify_query}")
-            cmd = build_yt_dlp_cmd(sc_target, use_cookies=False)
+            cmd = build_yt_dlp_cmd(sc_target)
             log_step(f"⬇️ Running yt-dlp (SoundCloud): {' '.join(cmd)}")
             result = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
             if result.returncode != 0:
@@ -1313,7 +1401,7 @@ async def import_url(request: ImportUrlRequest):
                     f"⚠️ SoundCloud search failed, trying YouTube: {result.stderr[:300]}"
                 )
                 yt_target = f"ytsearch1:{spotify_query}"
-                cmd = build_yt_dlp_cmd(yt_target, use_cookies=True)
+                cmd = build_yt_dlp_cmd(yt_target)
                 log_step(f"⬇️ Fallback to YouTube: {' '.join(cmd)}")
                 result = subprocess.run(
                     cmd, capture_output=True, text=True, timeout=300
@@ -1326,7 +1414,7 @@ async def import_url(request: ImportUrlRequest):
         else:
             # Direct YouTube URL: try YouTube first, fall back to SoundCloud title search
             log_step(f"⬇️ Attempting direct YouTube download: {url}")
-            cmd = build_yt_dlp_cmd(url, use_cookies=True)
+            cmd = build_yt_dlp_cmd(url)
             log_step(f"⬇️ Running yt-dlp (YouTube direct): {' '.join(cmd)}")
             result = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
             if result.returncode != 0 and (
@@ -1337,7 +1425,7 @@ async def import_url(request: ImportUrlRequest):
                 )
                 sc_query = f"{artist} - {title}" if title != "Unknown Track" else url
                 sc_target = f"scsearch1:{sc_query}"
-                cmd = build_yt_dlp_cmd(sc_target, use_cookies=False)
+                cmd = build_yt_dlp_cmd(sc_target)
                 log_step(f"⬇️ Fallback SoundCloud search: {sc_query}")
                 result = subprocess.run(
                     cmd, capture_output=True, text=True, timeout=300
@@ -1382,7 +1470,7 @@ async def import_url(request: ImportUrlRequest):
         log_step(f"🎸 Chords: {len(chords)} detected")
 
         demucs_start = now()
-        extracted_stems = run_demucs(file_path)
+        extracted_stems = await asyncio.to_thread(run_demucs, file_path)
         stems_folder = (
             os.path.dirname(list(extracted_stems.values())[0])
             if extracted_stems
@@ -1420,8 +1508,7 @@ async def import_url(request: ImportUrlRequest):
             "lyrics": lyrics,
             "stems_path": stems_folder or "",
             "extracted_stems": {
-                stem: f"/audio/{os.path.relpath(path, OUT_DIR)}"
-                for stem, path in extracted_stems.items()
+                stem: stem_audio_url(path) for stem, path in extracted_stems.items()
             },
             "original_path": "",
             "duration_seconds": audio_duration,
@@ -1540,7 +1627,7 @@ async def import_url_async(request: ImportUrlAsyncRequest):
             unique_id = uuid.uuid4().hex[:8]
             output_template = os.path.join(UPLOAD_DIR, f"dl_{unique_id}.%(ext)s")
 
-            def build_cmd(target, use_cookies=True):
+            def build_cmd(target):
                 c = [
                     sys.executable,
                     "-m",
@@ -1558,13 +1645,6 @@ async def import_url_async(request: ImportUrlAsyncRequest):
                     "-o",
                     output_template,
                 ]
-                if use_cookies:
-                    cp = os.path.join(BASE_DIR, "cookies.txt")
-                    if (
-                        os.path.exists(cp)
-                        and (time.time() - os.path.getmtime(cp)) / 86400 < 7
-                    ):
-                        c.extend(["--cookies", cp])
                 c.append(target)
                 return c
 
@@ -1572,7 +1652,7 @@ async def import_url_async(request: ImportUrlAsyncRequest):
             if is_spotify:
                 sc_target = f"scsearch1:{spotify_query}"
                 r = subprocess.run(
-                    build_cmd(sc_target, False),
+                    build_cmd(sc_target),
                     capture_output=True,
                     text=True,
                     timeout=300,
@@ -1665,8 +1745,7 @@ async def import_url_async(request: ImportUrlAsyncRequest):
                 "lyrics": lyrics,
                 "stems_path": stems_folder or "",
                 "extracted_stems": {
-                    stem: f"/audio/{os.path.relpath(path, OUT_DIR)}"
-                    for stem, path in extracted_stems.items()
+                    stem: stem_audio_url(path) for stem, path in extracted_stems.items()
                 },
                 "original_path": "",
                 "duration_seconds": elapsed(total_start),
@@ -1787,7 +1866,7 @@ async def start_analyze_quick_job(request: ImportUrlAsyncRequest):
             unique_id = uuid.uuid4().hex[:8]
             output_template = os.path.join(UPLOAD_DIR, f"dl_{unique_id}.%(ext)s")
 
-            def build_cmd(target, use_cookies=True):
+            def build_cmd(target):
                 c = [
                     sys.executable,
                     "-m",
@@ -1805,13 +1884,6 @@ async def start_analyze_quick_job(request: ImportUrlAsyncRequest):
                     "-o",
                     output_template,
                 ]
-                if use_cookies:
-                    cp = os.path.join(BASE_DIR, "cookies.txt")
-                    if (
-                        os.path.exists(cp)
-                        and (time.time() - os.path.getmtime(cp)) / 86400 < 7
-                    ):
-                        c.extend(["--cookies", cp])
                 c.append(target)
                 return c
 
@@ -1819,7 +1891,7 @@ async def start_analyze_quick_job(request: ImportUrlAsyncRequest):
             if is_spotify:
                 sc_target = f"scsearch1:{spotify_query}"
                 r = subprocess.run(
-                    build_cmd(sc_target, False),
+                    build_cmd(sc_target),
                     capture_output=True,
                     text=True,
                     timeout=300,
@@ -1865,7 +1937,7 @@ async def start_analyze_quick_job(request: ImportUrlAsyncRequest):
                 mono=AUDIO_LOAD_MONO,
                 duration=AUDIO_ANALYZE_DURATION,
             )
-            audio_duration = float(librosa.get_duration(y=y_audio, sr=sr))
+            audio_duration = float(librosa.get_duration(path=file_path))
             bpm = detect_bpm_robust(y_audio, sr)
             time_signature = detect_time_signature(y_audio, sr, bpm)
             job_update(job_id, f"🥁 BPM: {bpm}  Key: detecting...", progress=25)
@@ -1947,12 +2019,12 @@ async def start_lyrics_job(request: StartLyricsJobRequest):
             lyrics = transcribe_with_groq(file_path)
             audio_duration = float(librosa.get_duration(path=file_path))
             lyrics = post_process_lyrics(lyrics, audio_duration)
-            
+
             jobs[job_id]["result"] = {"lyrics": lyrics}
             jobs[job_id]["status"] = "done"
             jobs[job_id]["stage"] = "✅ Lyrics transcription complete!"
             jobs[job_id]["progress"] = 100
-            
+
             log_step(f"✅ Lyrics job {job_id} complete in {elapsed(total_start)}s")
 
         except Exception as e:
@@ -1964,6 +2036,7 @@ async def start_lyrics_job(request: StartLyricsJobRequest):
     t = threading.Thread(target=run_lyrics_job, daemon=True)
     t.start()
     return {"job_id": job_id, "status": "started"}
+
 
 @app.post("/start-structure-job")
 async def start_structure_job(request: StructureRequest):
@@ -1981,19 +2054,20 @@ async def start_structure_job(request: StructureRequest):
         total_start = now()
         try:
             job_update(job_id, "🧠 Analyzing song structure...", progress=10)
-            
+
             # Call the async structure function from a new event loop
             import asyncio
+
             loop = asyncio.new_event_loop()
             asyncio.set_event_loop(loop)
             res = loop.run_until_complete(structure(request))
             loop.close()
-            
+
             jobs[job_id]["result"] = res
             jobs[job_id]["status"] = "done"
             jobs[job_id]["stage"] = "✅ Structure analysis complete!"
             jobs[job_id]["progress"] = 100
-            
+
             log_step(f"✅ Structure job {job_id} complete in {elapsed(total_start)}s")
 
         except Exception as e:
@@ -2005,7 +2079,6 @@ async def start_structure_job(request: StructureRequest):
     t = threading.Thread(target=run_structure_job, daemon=True)
     t.start()
     return {"job_id": job_id, "status": "started"}
-
 
 
 @app.get("/job-status/{job_id}")
@@ -2027,31 +2100,23 @@ async def job_status(job_id: str):
 
 @app.get("/rescan-stems")
 async def rescan_stems():
-    """Scan the stems output directory for all valid stem folders."""
-    stems_base = os.path.join(OUT_DIR, DEMUCS_MODEL)
-    if not os.path.isdir(stems_base):
-        return {"stems": []}
-
-    found = []
-    for folder_name in os.listdir(stems_base):
-        folder_path = os.path.join(stems_base, folder_name)
-        if not os.path.isdir(folder_path):
+    """Find complete core stem sets; keep the legacy location when both exist."""
+    found = {}
+    for model in (DEMUCS_MODEL, DEMUCS_CORE_MODEL):
+        base = Path(OUT_DIR, model)
+        if not base.is_dir():
             continue
-        drums = os.path.join(folder_path, "drums.mp3")
-        bass = os.path.join(folder_path, "bass.mp3")
-        other = os.path.join(folder_path, "other.mp3")
-        vocals = os.path.join(folder_path, "vocals.mp3")
-        if all(os.path.isfile(f) for f in [drums, bass, other, vocals]):
-            found.append(
-                {
-                    "folder_name": folder_name,
-                    "stems_path": folder_path,
-                    "title": folder_name.replace("dl_", "").replace("_", " "),
+        for folder in sorted(base.iterdir()):
+            if folder.name in found or not folder.is_dir():
+                continue
+            if all((folder / f"{stem}.mp3").is_file() for stem in DEMUCS_CORE_STEMS):
+                found[folder.name] = {
+                    "folder_name": folder.name,
+                    "stems_path": str(folder),
+                    "title": folder.name.replace("dl_", "").replace("_", " "),
                 }
-            )
-
-    log_step(f"🔍 Rescan found {len(found)} stem folders in {stems_base}")
-    return {"stems": found}
+    log_step(f"Rescan found {len(found)} stem folders")
+    return {"stems": list(found.values())}
 
 
 @app.get("/analysis-data/{model}/{folder_name}")
