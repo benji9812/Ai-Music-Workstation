@@ -223,3 +223,41 @@ test("optional-stem import blocks unverified masters before job reservation", as
   }
   assert.ok(calls.every(path => path.endsWith("_allowed")));
 });
+
+test("running catalog exposes the verified original only to its owner", async () => {
+  let uploaded = false;
+  let grants = 0;
+  const handler = makeHandler({...config, splitOrigin:webOrigin}, mockFetch((path, body) => {
+    if (path.endsWith("_allowed")) return true;
+    if (path.endsWith("_split_state")) {
+      assert.equal(body.p_id, jobId);
+      if (body.p_owner !== userA) return {error:"not_found"};
+      return {...job, mode:"quick", original_suffix:".wav", status:"running",
+        uploaded_at:uploaded ? "2026-01-01" : null, visible_stems:[], cached_assets:{}, selection_status:null};
+    }
+    assert.equal(path, "/storage/v1/object/sign/aimw-workspace-preview/"+jobId+"/input.wav");
+    grants++;
+    return {signedURL:path.replace("/storage/v1","")+"?token=TEST-ONLY"};
+  }));
+  const route = "split-status?jobId="+jobId;
+  const before = await handler(browser(route));
+  assert.equal(before.status,200);
+  assert.equal((await before.json()).originalUrl,undefined);
+  assert.equal(grants,0);
+
+  uploaded = true;
+  const after = await handler(browser(route));
+  assert.equal(after.status,200);
+  const state = await after.json();
+  assert.equal(state.status,"running");
+  assert.equal(state.analysis,null);
+  assert.deepEqual(state.selected,[]);
+  assert.deepEqual(state.stems,{});
+  assert.match(state.originalUrl,/\/input[.]wav\?token=/);
+  assert.equal(grants,1);
+
+  const other = await handler(browser(route,{auth:"Bearer xx.yy.zz"}));
+  assert.equal(other.status,404);
+  assert.deepEqual(await other.json(),{error:"not_found"});
+  assert.equal(grants,1);
+});

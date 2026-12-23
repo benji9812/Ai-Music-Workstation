@@ -40,7 +40,7 @@ try {
     CREATE POLICY test_other_policy ON storage.objects FOR SELECT TO authenticated USING (true);
   `);
   await db.exec(sql);
-  for (const migration of ["catalog.sql", "split.sql"]) {
+  for (const migration of ["catalog.sql", "split.sql", "retry-split.sql"]) {
     await db.exec(await readFile(new URL(migration, import.meta.url), "utf8"));
   }
   await db.query("INSERT INTO auth.users VALUES ($1),($2),($3)", [ownerA,ownerB,stranger]);
@@ -150,7 +150,53 @@ try {
   assert.equal(await one("SELECT count(*)::int FROM aimw_preview.jobs WHERE parent_id=$1", [catalog.id]), 2);
   assert.equal((await status()).cached_assets.vocals,firstVoice);
   assert.equal(await one("SELECT public.aimw_wp_claim()"),null);
-  console.log("Isolated SQL verified: owner/lease protection, queue limits, and optional stems with cached reuse.");
+  // An exhausted child must stop blocking cached selection even if the PC
+  // is offline and no worker has yet reclaimed its lease.
+  const drumsRequest = await select(ownerA, ["drums"]);
+  assert.equal(drumsRequest.pending, true);
+  const drums = await one("SELECT public.aimw_wp_claim()");
+  const expire = id => db.query("UPDATE aimw_preview.jobs SET lease_until=now()-interval '1 minute' WHERE id=$1", [id]);
+  await expire(drums.id);
+  assert.equal((await status()).selection_status, "queued");
+  const drumsRetry = await one("SELECT public.aimw_wp_claim()");
+  assert.equal(drumsRetry.id, drums.id);
+  await expire(drumsRetry.id);
+  assert.equal((await status()).selection_status, "failed");
+  assert.equal((await select(ownerA, ["vocals"])).pending, false);
+  assert.deepEqual((await status()).visible_stems, ["vocals"]);
+  assert.equal((await status()).cached_assets.vocals, firstVoice);
+  assert.equal((await one("SELECT public.aimw_wp_finish_split($1,$2,false)",[drums.id,drumsRetry.lease_id])).error, "stale_lease");
+
+  // A transient failure can retry the same verified original, once, without
+  // resetting its attempt counter or creating another parent job.
+  const otherCatalog = await one("SELECT public.aimw_wp_prepare_split($1)", [ownerB]);
+  const attempt = await one("SELECT public.aimw_wp_claim()");
+  assert.equal(attempt.id, otherCatalog.id);
+  await object(otherCatalog.id + "/input.wav", 9671866, "audio/wav");
+  await one("SELECT public.aimw_wp_catalog_uploaded($1,$2)", [otherCatalog.id,attempt.lease_id]);
+  await one("SELECT public.aimw_wp_finish($1,$2,true,NULL)", [otherCatalog.id,attempt.lease_id]);
+  const retry = await one("SELECT public.aimw_wp_prepare_split($1)", [ownerB]);
+  assert.equal(retry.id, otherCatalog.id);
+  assert.equal(retry.status, "queued");
+  assert.equal(retry.attempts, 1);
+  assert.ok(retry.uploaded_at);
+  const secondAttempt = await one("SELECT public.aimw_wp_claim()");
+  assert.equal(secondAttempt.id, otherCatalog.id);
+  assert.equal(secondAttempt.attempts, 2);
+  assert.notEqual(secondAttempt.lease_id, attempt.lease_id);
+  await one("SELECT public.aimw_wp_finish($1,$2,true,NULL)", [otherCatalog.id,secondAttempt.lease_id]);
+  const exhausted = await one("SELECT public.aimw_wp_prepare_split($1)", [ownerB]);
+  assert.equal(exhausted.status, "failed");
+  assert.equal(exhausted.attempts, 2);
+  assert.equal(await one("SELECT public.aimw_wp_claim()"),null);
+  assert.equal((await one("SELECT public.aimw_wp_split_state($1,$2)", [ownerA,otherCatalog.id])).error,"not_found");
+  for (const role of ["anon", "authenticated"]) {
+    assert.equal(await one("SELECT has_function_privilege($1,'public.aimw_wp_prepare_split(uuid)','EXECUTE')", [role]), false);
+    assert.equal(await one("SELECT has_function_privilege($1,'public.aimw_wp_split_state(uuid,uuid)','EXECUTE')", [role]), false);
+    assert.equal(await one("SELECT has_function_privilege($1,'public.aimw_wp_select_split(uuid,uuid,text[])','EXECUTE')", [role]), false);
+  }
+
+  console.log("Isolated SQL verified: owner/lease protection, bounded recovery, queue limits, and optional stems with cached reuse.");
 } finally {
   await db.close();
 }
