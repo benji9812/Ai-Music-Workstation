@@ -45,7 +45,6 @@ from fastapi import (
 )
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
-from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from verified_demucs import UNVERIFIED_MODEL_EXIT
 
@@ -161,7 +160,34 @@ async def get_audio_upload(filename: str):
     )
 
 
-app.mount("/audio", StaticFiles(directory=OUT_DIR), name="audio")
+def resolve_stem_audio_path(model: str, folder: str, filename: str) -> Optional[Path]:
+    # Validate all URL components before using Windows filesystem APIs.
+    if model not in {DEMUCS_CORE_MODEL, DEMUCS_MODEL}:
+        return None
+    if not re.fullmatch(r"[A-Za-z0-9._ -]{1,255}", folder):
+        return None
+    if folder != folder.strip() or folder.endswith(".") or PureWindowsPath(folder).is_reserved():
+        return None
+    allowed = DEMUCS_CORE_STEMS if model == DEMUCS_CORE_MODEL else DEMUCS_ALL_STEMS
+    if filename not in {f"{stem}.mp3" for stem in allowed}:
+        return None
+    try:
+        root = Path(OUT_DIR).resolve()
+        expected = root / model / folder / filename
+        resolved = expected.resolve(strict=True)
+        if resolved == expected and resolved.is_file():
+            return resolved
+    except (OSError, RuntimeError):
+        pass
+    return None
+
+
+@app.api_route("/audio/{model}/{folder}/{filename}", methods=["GET", "HEAD"])
+async def get_stem_audio(model: str, folder: str, filename: str):
+    file_path = resolve_stem_audio_path(model, folder, filename)
+    if file_path is None:
+        raise HTTPException(status_code=404, detail="File not found")
+    return FileResponse(file_path, media_type="audio/mpeg", headers={"Accept-Ranges": "bytes"})
 
 # --- Background job tracking ---
 jobs: dict = {}  # job_id -> { status, stage, progress, result, error }
