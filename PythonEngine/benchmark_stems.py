@@ -3,9 +3,36 @@ import argparse
 import json
 import os
 import subprocess
+import sys
 import tempfile
+from unittest.mock import patch
 import time
 from pathlib import Path
+
+
+def profile_child(report: Path, args: list[str]) -> None:
+    """Instrument the pinned Demucs CLI only inside the synthetic benchmark."""
+    started = time.perf_counter()
+    import demucs.separate as cli
+
+    timings = {"imports_s": time.perf_counter() - started}
+
+    def measure(name, function):
+        def timed(*args, **kwargs):
+            before = time.perf_counter()
+            result = function(*args, **kwargs)
+            timings[name] = timings.get(name, 0) + time.perf_counter() - before
+            return result
+        return timed
+
+    with (
+        patch.object(cli, "get_model_from_args", measure("model_load_s", cli.get_model_from_args)),
+        patch.object(cli, "load_track", measure("decode_s", cli.load_track)),
+        patch.object(cli, "apply_model", measure("inference_s", cli.apply_model)),
+        patch.object(cli, "save_audio", measure("pcm_write_s", cli.save_audio)),
+    ):
+        cli.main(args)
+    report.write_text(json.dumps({key: round(value, 3) for key, value in timings.items()}))
 
 
 def run(seconds: int) -> None:
@@ -41,7 +68,17 @@ def run(seconds: int) -> None:
             assert quick["status"] == "success" and abs(quick["duration_seconds"] - seconds) < 0.2
             quick_elapsed = time.perf_counter() - start
             names = ["bass", "drums", "other", "vocals"]
-            separate = client.post("/separate-stems", json={"file_path": quick["original_path"], "stems": names})
+            report = Path(directory) / "timings.json"
+            launch = subprocess.run
+
+            def profile(cmd, **kwargs):
+                if cmd[:3] == [sys.executable, "-m", "demucs"]:
+                    cmd = [sys.executable, __file__, "--profile-child", str(report), *cmd[3:]]
+                return launch(cmd, **kwargs)
+
+            with patch.object(main.subprocess, "run", side_effect=profile):
+                separate = client.post("/separate-stems", json={"file_path": quick["original_path"], "stems": names})
+            ready = time.perf_counter() - start
             separate.raise_for_status()
             results = separate.json()
             assert results["status"] == "success"
@@ -50,16 +87,21 @@ def run(seconds: int) -> None:
                 part = client.get(audio_url, headers={"Range": "bytes=0-2047"})
                 assert part.status_code == 206 and len(part.content) == 2048
                 info = sf.info(Path(main.OUT_DIR) / audio_url.removeprefix("/audio/"))
-                assert abs(info.duration - seconds) < 0.4
+                assert info.samplerate == 44100 and info.channels == 2
+                assert abs(info.duration - seconds) < 0.05
                 tracks[name] = round(info.duration, 2)
             assert set(tracks) == set(names)
             print(json.dumps({"quick_s": round(quick_elapsed, 2),
                               "separate_s": results["analysis_time_seconds"],
-                              "total_s": round(time.perf_counter() - start, 2),
+                              "total_s": round(ready, 2),
+                              **json.loads(report.read_text()),
                               "mp3_stems": tracks, "range_http": 206}), flush=True)
 
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["--profile-child"]:
+        profile_child(Path(sys.argv[2]), sys.argv[3:])
+        sys.exit(0)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--seconds", type=int, default=180, choices=range(5, 241), metavar="5–240")
     run(parser.parse_args().seconds)

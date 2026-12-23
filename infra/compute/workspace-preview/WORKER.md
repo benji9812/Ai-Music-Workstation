@@ -28,3 +28,22 @@ python -m unittest discover -s infra/compute/workspace-preview -p test_worker.py
 ```
 
 [Supabase Storage signed uploads](https://supabase.com/docs/reference/javascript/storage-from-uploadtosignedurl) · [Storage client implementation](https://github.com/supabase/storage-js/blob/main/src/packages/StorageFileApi.ts)
+
+## Reproduce the local timing and change hosts
+
+Use the engine environment and a cached htdemucs model. From PythonEngine run
+`python benchmark_stems.py --seconds 180` and
+`python benchmark_quick.py --seconds 180 --warm-runs 3` on an idle GPU.
+The supervisor defaults to 3-second segments and zero random shifts. The CLI
+chooses the available device. The benchmark explicitly requires CUDA.
+Demucs still computes all components. Private temporary PCM files are discarded
+after at most two concurrent FFmpeg encoders produce the requested tracks.
+
+To relocate, stop the old supervisor and verify shutdown. On the replacement
+host use the same pinned Python dependencies, FFmpeg with libmp3lame,
+preloaded approved weights, loopback engine and private scratch directory.
+Use the manual runner above on Linux with a single bounded process under
+a supervisor. Allow only outbound access to the isolated HTTPS endpoints
+and approved provider. Provision the worker token at runtime. Start with
+a health check and one synthetic job, verify the lease, cleanup and HTTP 206,
+then enable bounded polling. No browser endpoint or database change is needed.

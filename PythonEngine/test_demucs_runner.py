@@ -25,9 +25,15 @@ class DemucsRunnerTests(unittest.TestCase):
         self.enterContext(patch.dict(os.environ))
         for name in ("AMW_DEMUCS_DEVICE", "AMW_DEMUCS_SEGMENT", "AMW_DEMUCS_SHIFTS"):
             os.environ.pop(name, None)
-        self.resample = self.enterContext(
-            patch.object(main, "resample_mp3_to_target_sr")
+        self.encode = self.enterContext(
+            patch.object(main, "encode_stem", side_effect=self.fake_encode)
         )
+
+    @staticmethod
+    def fake_encode(source):
+        encoded = source.with_suffix(".mp3")
+        encoded.write_bytes(source.read_bytes())
+        return encoded
 
     def fake_demucs(self, cmd, **kwargs):
         self.assertEqual(kwargs["timeout"], main.DEMUCS_TIMEOUT_SECONDS)
@@ -40,7 +46,7 @@ class DemucsRunnerTests(unittest.TestCase):
         self.assertEqual(folder.parent.parent.parent, self.out.parent)
         folder.mkdir(parents=True)
         for stem in main.DEMUCS_ALL_STEMS:
-            (folder / f"{stem}.mp3").write_bytes(stem.encode())
+            (folder / f"{stem}.wav").write_bytes(stem.encode())
         self.last_command = cmd
         return subprocess.CompletedProcess(cmd, 0)
 
@@ -61,7 +67,7 @@ class DemucsRunnerTests(unittest.TestCase):
             main.stem_audio_url(result["vocals"]),
             "/audio/htdemucs/test input/vocals.mp3",
         )
-        self.assertEqual(self.resample.call_count, 2)
+        self.assertEqual(self.encode.call_count, 2)
         self.assertNotIn("--device", self.last_command)
         self.assertNotIn("--segment", self.last_command)
         self.assertNotIn("--shifts", self.last_command)
@@ -73,12 +79,32 @@ class DemucsRunnerTests(unittest.TestCase):
         self.assertEqual(list(result), ["piano", "guitar"])
         self.assertEqual(Path(result["piano"]).parent.parent.name, "htdemucs_6s")
 
-    def test_legacy_call_still_publishes_all_six(self):
+    def test_default_is_four_pcm_sources_encoded_once(self):
         with patch.object(main.subprocess, "run", side_effect=self.fake_demucs):
             result = main.run_demucs(str(self.audio))
-        self.assertEqual(tuple(result), main.DEMUCS_ALL_STEMS)
-        self.assertIn("htdemucs_6s", self.last_command)
-        self.assertEqual(self.resample.call_count, 6)
+        self.assertEqual(tuple(result), main.DEMUCS_CORE_STEMS)
+        self.assertIn("htdemucs", self.last_command)
+        self.assertNotIn("--mp3", self.last_command)
+        self.assertEqual(self.encode.call_count, 4)
+
+    def test_empty_selection_never_launches_demucs(self):
+        with patch.object(main.subprocess, "run") as process:
+            with self.assertRaisesRegex(ValueError, "Unsupported stem"):
+                main.run_demucs(str(self.audio), [])
+            process.assert_not_called()
+
+    def test_failed_encode_publishes_nothing(self):
+        def fail_second(source):
+            if source.stem == "bass":
+                raise RuntimeError("encoding failed")
+            return self.fake_encode(source)
+
+        self.encode.side_effect = fail_second
+        with patch.object(main.subprocess, "run", side_effect=self.fake_demucs):
+            with self.assertRaisesRegex(RuntimeError, "encoding failed"):
+                main.run_demucs(str(self.audio), ["drums", "bass"])
+        self.assertEqual(list(self.out.iterdir()), [])
+        self.assertEqual(list(self.root.glob("amw-demucs-*")), [])
 
     def test_opt_in_settings_and_invalid_stem_rejected_before_runner(self):
         with patch.dict(
@@ -157,14 +183,14 @@ class DemucsRunnerTests(unittest.TestCase):
         def incomplete_demucs(cmd, **kwargs):
             result = self.fake_demucs(cmd, **kwargs)
             staged = Path(cmd[cmd.index("-o") + 1], "htdemucs", self.audio.stem)
-            (staged / "drums.mp3").unlink()
+            (staged / "drums.wav").unlink()
             return result
 
         with patch.object(main.subprocess, "run", side_effect=incomplete_demucs):
             with self.assertRaisesRegex(RuntimeError, "all requested stems"):
                 main.run_demucs(str(self.audio), ["bass", "drums"])
         self.assertEqual((existing / "bass.mp3").read_bytes(), b"old bass")
-        self.resample.assert_not_called()
+        self.encode.assert_not_called()
 
     def test_rescan_lists_both_models_without_duplicate_legacy_project(self):
         for model, folder_name, stems in (

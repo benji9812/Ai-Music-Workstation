@@ -28,3 +28,15 @@ this branch. Historical credential revocation and release approval remain open.
   containment, owner attribution and explicit release clearance before push.
   Test actual login, signed 206 responses, worker and mix sync after tempo
   and pitch changes on a protected build of that SHA. No production cutover.
+
+## Local GPU measurement
+
+GTX 1660 Ti, PyTorch 2.7.1+cu118, Demucs 4.0.1, segment 3, shifts 0.
+One 180-second synthetic track per route run with the GPU initially at 2-3%.
+The baseline took 23.84 s quick plus 98.37 s separation and encoding.
+Single encoding took 23.60 s cold quick plus 62.22 s for four MP3s,
+85.83 s until ready. The latter included 8.86 s imports, 1.06 s model load,
+0.54 s decode, 43.31 s inference, 1.11 s PCM writes and 5.54 s encoding.
+All four were 44.1 kHz stereo, 180.00 s, HTTP 206 locally. A separate
+three-run warm quick median was 11.63 s. No cloud queue, upload or browser
+time was measured. These are sample timings, not throughput guarantees.

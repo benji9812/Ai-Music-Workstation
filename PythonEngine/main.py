@@ -10,6 +10,7 @@ import time
 import traceback
 import uuid
 import warnings
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from functools import lru_cache
 from pathlib import Path, PureWindowsPath
@@ -246,78 +247,24 @@ def require_file(path: str, label: str):
         raise RuntimeError(f"{label} is missing: {path}")
 
 
-def resample_mp3_to_target_sr(path: str, target_sr: int = TARGET_AUDIO_SR):
-    temp_path = f"{path}.tmp.mp3"
-    cmd = [
-        "ffmpeg",
-        "-y",
-        "-i",
-        path,
-        "-ar",
-        str(target_sr),
-        "-ac",
-        "2",
-        "-codec:a",
-        "libmp3lame",
-        "-q:a",
-        "2",
-        temp_path,
-    ]
-    try:
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
-        if result.returncode != 0:
-            log_step(f"⚠️ ffmpeg resample failed: {result.stderr[:200]}")
-            raise RuntimeError("ffmpeg resample failed")
-        os.replace(temp_path, path)
-        log_step(f"✅ Resampled to {target_sr} Hz: {os.path.basename(path)}")
-        return
-    except FileNotFoundError:
-        log_step("⚠️ ffmpeg not found; falling back to librosa")
-    except Exception as e:
-        log_step(f"⚠️ ffmpeg resample error: {e}")
-    finally:
-        cleanup_file(temp_path)
-
-    temp_wav = f"{path}.tmp.wav"
-    temp_mp3 = f"{path}.tmp_fallback.mp3"
-    try:
-        y, _ = librosa.load(path, sr=target_sr, mono=False)
-        if y.ndim == 1:
-            y = np.expand_dims(y, axis=0)
-        y = np.transpose(y, (1, 0))
-        sf.write(temp_wav, y, target_sr)
-        fallback_cmd = [
-            "ffmpeg",
-            "-y",
-            "-i",
-            temp_wav,
-            "-ar",
-            str(target_sr),
-            "-ac",
-            "2",
-            "-codec:a",
-            "libmp3lame",
-            "-q:a",
-            "2",
-            temp_mp3,
-        ]
-        result = subprocess.run(
-            fallback_cmd, capture_output=True, text=True, timeout=120
-        )
-        if result.returncode != 0:
-            log_step(f"⚠️ librosa fallback encode failed: {result.stderr[:200]}")
-            return
-        os.replace(temp_mp3, path)
-        log_step(
-            f"✅ Resampled (librosa fallback) to {target_sr} Hz: {os.path.basename(path)}"
-        )
-    except FileNotFoundError:
-        log_step("⚠️ ffmpeg not found for fallback encode; skipping resample")
-    except Exception as e:
-        log_step(f"⚠️ librosa fallback error: {e}")
-    finally:
-        cleanup_file(temp_wav)
-        cleanup_file(temp_mp3)
+def encode_stem(source: Path) -> Path:
+    """Encode a staged PCM stem once, with gapless metadata on seekable output."""
+    target = source.with_suffix(".mp3")
+    result = subprocess.run(
+        [
+            "ffmpeg", "-nostdin", "-v", "error", "-i", str(source),
+            "-ar", str(TARGET_AUDIO_SR), "-ac", "2", "-codec:a", "libmp3lame",
+            "-q:a", "2", str(target),
+        ],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        timeout=120,
+        check=False,
+    )
+    if result.returncode or not target.is_file() or not target.stat().st_size:
+        raise RuntimeError("Selected stem could not be encoded.")
+    return target
 
 
 @app.get("/health")
@@ -675,12 +622,11 @@ def run_demucs(
     stems_to_extract: Optional[List[str]] = None,
     job_id: Optional[str] = None,
 ):
-    want_stems = list(dict.fromkeys(stems_to_extract or DEMUCS_ALL_STEMS))
-    if not set(want_stems).issubset(DEMUCS_ALL_STEMS):
+    requested = DEMUCS_CORE_STEMS if stems_to_extract is None else stems_to_extract
+    want_stems = list(dict.fromkeys(requested))
+    if not want_stems or not set(want_stems).issubset(DEMUCS_ALL_STEMS):
         raise ValueError("Unsupported stem selection.")
-    model = DEMUCS_MODEL
-    if stems_to_extract and set(want_stems).issubset(DEMUCS_CORE_STEMS):
-        model = DEMUCS_CORE_MODEL
+    model = DEMUCS_CORE_MODEL if set(want_stems).issubset(DEMUCS_CORE_STEMS) else DEMUCS_MODEL
     cli_options = demucs_local_cli_options()
 
     if job_id:
@@ -696,17 +642,12 @@ def run_demucs(
         with tempfile.TemporaryDirectory(
             prefix="amw-demucs-", dir=output_dir.parent
         ) as stage:
-            # Preview subsets: avoid encoding unused stems and double-encoding chosen ones.
-            pcm_stage = os.getenv("AMW_LOCAL_ENGINE_ONLY") == "1" and len(
-                want_stems
-            ) < len(DEMUCS_CORE_STEMS)
             cmd = [
                 sys.executable,
                 "-m",
                 "demucs",
                 "-n",
                 model,
-                *([] if pcm_stage else ["--mp3"]),
                 "-o",
                 stage,
                 *cli_options,
@@ -732,51 +673,15 @@ def run_demucs(
             log_step(f"Demucs {model} finished in {time.perf_counter() - started:.2f}s")
 
             staged_folder = Path(stage, model, folder_name)
-            suffix = ".wav" if pcm_stage else ".mp3"
-            staged_files = {
-                stem: staged_folder / f"{stem}{suffix}" for stem in want_stems
-            }
-            if not all(
-                path.is_file() and path.stat().st_size > 0
-                for path in staged_files.values()
-            ):
+            sources = [staged_folder / f"{stem}.wav" for stem in want_stems]
+            if not all(path.is_file() and path.stat().st_size for path in sources):
                 raise RuntimeError("Demucs did not produce all requested stems.")
 
-            if pcm_stage:
-                for stem, path in staged_files.items():
-                    encoded = path.with_suffix(".mp3")
-                    proc = subprocess.run(
-                        [
-                            "ffmpeg",
-                            "-nostdin",
-                            "-v",
-                            "error",
-                            "-i",
-                            str(path),
-                            "-ar",
-                            str(TARGET_AUDIO_SR),
-                            "-ac",
-                            "2",
-                            "-codec:a",
-                            "libmp3lame",
-                            "-q:a",
-                            "2",
-                            str(encoded),
-                        ],
-                        stdin=subprocess.DEVNULL,
-                        capture_output=True,
-                        timeout=120,
-                    )
-                    if (
-                        proc.returncode
-                        or not encoded.is_file()
-                        or not encoded.stat().st_size
-                    ):
-                        raise RuntimeError("Selected stem could not be encoded.")
-                    staged_files[stem] = encoded
-            else:
-                for path in staged_files.values():
-                    resample_mp3_to_target_sr(str(path))
+            # Finish every encode before publishing any changes to the current mix.
+            encode_start = time.perf_counter()
+            with ThreadPoolExecutor(max_workers=min(2, len(sources))) as pool:
+                staged_files = dict(zip(want_stems, pool.map(encode_stem, sources)))
+            log_step(f"Stem encoding finished in {time.perf_counter() - encode_start:.2f}s")
             final_folder = output_dir / model / folder_name
             final_folder.mkdir(parents=True, exist_ok=True)
             result = {}
@@ -993,10 +898,6 @@ class SeparateStemsRequest(BaseModel):
 async def separate_stems(request_data: SeparateStemsRequest):
     total_start = now()
     try:
-        # 1. Log incoming request details
-        log_step("--- Incoming /separate-stems JSON request ---")
-        log_step(f"Request data: {request_data}")
-
         ensure_runtime_dirs()
 
         stems_list = request_data.stems
@@ -1010,9 +911,6 @@ async def separate_stems(request_data: SeparateStemsRequest):
 
         audio_file_path = resolve_uploaded_audio_path(request_data.file_path)
 
-        log_step(
-            f"📥 /separate-stems: Resolving stored upload: {request_data.file_path}"
-        )
         if not audio_file_path:
             detail = "Uploaded audio file was not found."
             log_step(f"❌ 404 Not Found: {detail}")
@@ -1034,17 +932,10 @@ async def separate_stems(request_data: SeparateStemsRequest):
             "analysis_time_seconds": elapsed(total_start),
         }
 
-    except HTTPException as he:
-        # Re-log the specific HTTP error
-        log_step(f"⚠️ HTTPException {he.status_code}: {he.detail}")
+    except HTTPException:
         raise
-    except Exception as e:
-        print("\n============== Traceback ==============")
-        print(traceback.format_exc())
-        print("============== End Traceback ==============")
-        error_msg = f"Separate stems failed: {str(e)}"
-        log_step(f"❌ Critical Error: {error_msg}")
-        raise HTTPException(status_code=500, detail=error_msg)
+    except Exception:
+        raise HTTPException(status_code=500, detail="Stem separation failed.") from None
 
 
 class StructureRequest(BaseModel):

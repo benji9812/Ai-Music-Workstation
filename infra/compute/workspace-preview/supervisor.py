@@ -104,6 +104,9 @@ def engine(runtime):
         PYTHON_DOTENV_DISABLED="1",
         PYTHONIOENCODING="utf-8",
     )
+    # Fit the measured 6 GiB card. An alternate host can override either value.
+    env.setdefault("AMW_DEMUCS_SEGMENT", "3")
+    env.setdefault("AMW_DEMUCS_SHIFTS", "0")
     for key in (TOKEN_NAME, "GROQ_API_KEY", "GOOGLE_API_KEY", "GEMINI_API_KEY"):
         env.pop(key, None)
     port_file = runtime / "engine.port"
