@@ -40,3 +40,15 @@ Single encoding took 23.60 s cold quick plus 62.22 s for four MP3s,
 All four were 44.1 kHz stereo, 180.00 s, HTTP 206 locally. A separate
 three-run warm quick median was 11.63 s. No cloud queue, upload or browser
 time was measured. These are sample timings, not throughput guarantees.
+
+## Dependency checks
+
+The review web lockfile moved to Vite 8.4.5 and Vitest 5.0.3. npm audit
+reported 0 findings after a clean install with scripts disabled, down from
+24 (all development dependencies). The root and Edge locks reported 0.
+The six .NET projects reported no vulnerable packages including transitives.
+Python pins matched the existing environment, but PyPI reported advisories
+for 19 of 119 unique versions checked, including torch, Starlette, aiohttp
+and Pillow. These include optional dependencies. Reachability and compatible
+patched versions still need validation in an isolated environment before
+release. Never load user-provided model checkpoints.
