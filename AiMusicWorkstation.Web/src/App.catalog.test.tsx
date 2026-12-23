@@ -15,11 +15,6 @@ vi.mock("./lib/workspacePreview", async importOriginal => ({
   ...await importOriginal<typeof import("./lib/workspacePreview")>(), WORKSPACE_PREVIEW:true, STRICT_LINK_PREVIEW:true,
 }));
 vi.mock("@vercel/speed-insights/react", () => ({ SpeedInsights: () => null }));
-vi.mock("tone", () => ({
-  PitchShift: class {},
-  getContext: () => ({ rawContext: {} }),
-  start: async () => {},
-}));
 
 beforeEach(() => {
   window.history.replaceState({}, "", "/app");

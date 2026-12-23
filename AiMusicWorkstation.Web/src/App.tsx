@@ -1,5 +1,5 @@
 import React from "react";
-import { PitchShift, getContext, start as toneStart } from "tone";
+import { createPitchBus } from "./lib/pitch";
 import { SpeedInsights } from "@vercel/speed-insights/react";
 import "./index.css";
 import { supabase } from "./lib/supabaseClient";
@@ -11,6 +11,7 @@ import { useAuthStore } from "./store/authStore";
 import { WORKSPACE_PREVIEW, STRICT_LINK_PREVIEW, CATALOG_SAMPLE_URL, runCatalogPreview,
   runWorkspacePreview, readPreviewStatus, selectPreviewStems, type PreviewStem, type PreviewStatus, type WorkspaceMode } from "./lib/workspacePreview";
 import { useLibrary } from "./lib/useLibrary";
+import { activeChannels, alignChannels, playChannels, setSpeed } from "./lib/transport";
 import { runAnalysisJob } from "./lib/pollJob";
 import { applyLiveStemGain, calculateStemGain } from "./mixerGain";
 import {
@@ -804,8 +805,11 @@ function Workspace() {
   const [metronomeEnabled, setMetronomeEnabled] = useState(false);
   const [countInEnabled, setCountInEnabled] = useState(false);
   const [repeatEnabled, setRepeatEnabled] = useState(false);
-  const [transposeEnabled, setTransposeEnabled] = useState(false);
+  const [speed, setPlaybackSpeed] = useState(1);
+  const countInTimer = useRef<ReturnType<typeof setInterval> | null>(null);
+  const playbackRequest = useRef(0);
   const [transposeSteps, setTransposeSteps] = useState(0);
+  const transposeEnabled = transposeSteps !== 0;
   const [masterVol, setMasterVol] = useState(100);
 
   // Mixer states
@@ -930,7 +934,15 @@ function Workspace() {
     lyricsTask.current?.abort();
   }, []);
 
+  const cancelStart = () => {
+    playbackRequest.current++;
+    if (countInTimer.current !== null) clearInterval(countInTimer.current);
+    countInTimer.current = null;
+    setIsCountingIn(false);
+  };
+
   const resetAnalysis = () => {
+    cancelStart();
     structureTask.current?.abort();
     lyricsTask.current?.abort();
     setIsStructureLoading(false);
@@ -1036,6 +1048,8 @@ function Workspace() {
     });
     const channels = stems.current;
     return () => {
+      if (countInTimer.current !== null) clearInterval(countInTimer.current);
+      pitchShiftRef.current?.dispose();
       for (const audio of Object.values(channels)) {
         audio.pause();
         audio.removeAttribute("src");
@@ -1054,7 +1068,8 @@ function Workspace() {
       projectLoadTokenRef.current === projectLoadToken;
 
     Object.values(stems.current).forEach((audio) => {
-      audio.src = "";
+      audio.pause();
+      audio.removeAttribute("src");
     });
     Object.values(stemObjectUrls.current).forEach((url) => {
       URL.revokeObjectURL(url);
@@ -1217,7 +1232,7 @@ function Workspace() {
       setMutes({ drums: false, bass: false, other: false, vocals: false });
       setSolos({ drums: false, bass: false, other: false, vocals: false });
     } else if (audioSource.kind === "original") {
-      Object.values(stems.current).forEach((audio) => (audio.src = ""));
+      activeChannels(stems.current).forEach(audio => { audio.pause(); audio.removeAttribute("src"); });
       const originalEl = stems.current.original;
       setVolumes({ original: 80 });
       setMutes({ original: false });
@@ -1234,7 +1249,7 @@ function Workspace() {
         abortController.signal,
       );
     } else {
-      Object.values(stems.current).forEach((audio) => (audio.src = ""));
+      activeChannels(stems.current).forEach(audio => { audio.pause(); audio.removeAttribute("src"); });
       setVolumes({});
       setMutes({});
       setSolos({});
@@ -1245,52 +1260,27 @@ function Workspace() {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const lyricsScrollRef = useRef<HTMLDivElement>(null);
 
-  // ── Pitch-shift pipeline (Tone.js) ─────────────────────────────────────
-  const pitchShiftRef = useRef<PitchShift | null>(null);
+  const pitchShiftRef = useRef<ReturnType<typeof createPitchBus> | null>(null);
   const stemGainNodesRef = useRef<Record<string, GainNode>>({});
-  const audioPipelineInitializedRef = useRef(false);
 
-  const initAudioPipeline = () => {
-    if (audioPipelineInitializedRef.current) return;
-    audioPipelineInitializedRef.current = true; // Guard before any async yields
-    try {
-      const toneCtx = getContext().rawContext as AudioContext;
-      const ps = new PitchShift({
-        pitch: transposeSteps,
-        windowSize: transposeSteps < 0 ? 0.2 : 0.1,
-      });
-      ps.toDestination();
-      pitchShiftRef.current = ps;
-      Object.keys(stems.current).forEach((k) => {
-        try {
-          const source = toneCtx.createMediaElementSource(stems.current[k]);
-          const gain = toneCtx.createGain();
-          stemGainNodesRef.current[k] = gain;
-          const anySolo = Object.values(solos).some((isSoloed) => isSoloed);
-          applyLiveStemGain(
-            stems.current[k],
-            gain,
-            calculateStemGain(
-              volumes[k],
-              masterVol,
-              Boolean(mutes[k]),
-              Boolean(solos[k]),
-              anySolo,
-            ),
-          );
-          source.connect(gain);
-          // ps.input is a Tone.Gain wrapper; .input on that gives the native GainNode
-          gain.connect((ps as any).input.input as GainNode);
-        } catch (e) {
-          console.warn(`[PitchShift] stem "${k}" pipeline error:`, e);
-        }
-      });
-    } catch (e) {
-      console.warn("[PitchShift] initAudioPipeline error:", e);
-      audioPipelineInitializedRef.current = false; // Allow retry
+  const initAudioPipeline = async () => {
+    if (!pitchShiftRef.current) {
+      const context = new AudioContext();
+      const bus = createPitchBus(context);
+      bus.setPitch(transposeSteps);
+      pitchShiftRef.current = bus;
+      const anySolo = Object.values(solos).some(Boolean);
+      for (const [name, audio] of Object.entries(stems.current)) {
+        const gain = context.createGain();
+        stemGainNodesRef.current[name] = gain;
+        applyLiveStemGain(audio, gain, calculateStemGain(
+          volumes[name], masterVol, Boolean(mutes[name]), Boolean(solos[name]), anySolo,
+        ));
+        context.createMediaElementSource(audio).connect(gain).connect(bus.input);
+      }
     }
+    await pitchShiftRef.current.resume();
   };
-  // ────────────────────────────────────────────────────────────────────────
 
   const isManualScrollRef = useRef<boolean>(false);
   const manualScrollTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(
@@ -1328,7 +1318,7 @@ function Workspace() {
     (time: number) => {
       const safeDuration = readDuration();
       const clamped = clampTime(time, safeDuration);
-      const audioElements = Object.values(stems.current);
+      const audioElements = activeChannels(stems.current);
 
       // Synchronous tight loop for simultaneous property updates.
       // This ensures the browser receives all seek requests in the same execution block.
@@ -1359,13 +1349,12 @@ function Workspace() {
     });
   }, [volumes, mutes, solos, masterVol]);
 
-  // Update pitch shifter when transposeSteps changes
   useEffect(() => {
-    if (pitchShiftRef.current) {
-      pitchShiftRef.current.pitch = transposeSteps;
-      // Increase window size for downward shifts to mitigate static/artifacts
-      pitchShiftRef.current.windowSize = transposeSteps < 0 ? 0.2 : 0.1;
-    }
+    setSpeed(activeChannels(stems.current), speed);
+  }, [speed]);
+
+  useEffect(() => {
+    pitchShiftRef.current?.setPitch(transposeSteps);
   }, [transposeSteps]);
 
   // ── Metronome lookahead scheduler ───────────────────────────────────────
@@ -1386,7 +1375,7 @@ function Workspace() {
 
     const bpm = result?.bpm ?? 120;
     const beatsPerMeasure = result?.time_signature ?? 4;
-    const beatInterval = 60 / bpm; // seconds per beat
+    const beatInterval = 60 / (bpm * speed); // seconds per beat
 
     const SCHEDULE_AHEAD_SECS = 0.1; // how far ahead to schedule
     const TICK_MS = 25; // scheduler poll interval
@@ -1423,16 +1412,17 @@ function Workspace() {
         metroSchedulerRef.current = null;
       }
     };
-  }, [isMetroActive, result?.bpm, result?.time_signature]);
+  }, [isMetroActive, result?.bpm, result?.time_signature, speed]);
   // ────────────────────────────────────────────────────────────────────────
 
   // Sync time
   useEffect(() => {
     const interval = setInterval(() => {
       if (isPlaying) {
-        const activeStemKey = Object.keys(stems.current).find(k => stems.current[k].src) || Object.keys(stems.current)[0];
-        if (!activeStemKey) return; // No stems to play
-        const current = stems.current[activeStemKey].currentTime;
+        const channels = activeChannels(stems.current);
+        if (!channels.length) return;
+        alignChannels(channels);
+        const current = channels[0].currentTime;
         const safeDuration = readDuration();
         const safeCurrent = clampTime(current, safeDuration);
         setCurrentTime(safeCurrent);
@@ -1477,24 +1467,32 @@ function Workspace() {
     return () => clearInterval(interval);
   }, [isPlaying, result, isDragging]);
 
-  // Handle playback end (repeat and play/pause icon)
+  const startMix = React.useCallback(async () => {
+    const request = ++playbackRequest.current;
+    try {
+      await playChannels(activeChannels(stems.current), speed);
+      if (request === playbackRequest.current) setIsPlaying(true);
+    } catch {
+      if (request !== playbackRequest.current) return;
+      setIsPlaying(false);
+      setError("Playback failed. Reload the original or the selected tracks.");
+    }
+  }, [speed]);
+
   useEffect(() => {
-    const activeStemKey = Object.keys(stems.current).find(k => stems.current[k].src) || Object.keys(stems.current)[0];
-    if (!activeStemKey) return;
-    const firstAudioElement = stems.current[activeStemKey];
-    const handleEnded = () => {
-      if (repeatEnabled) {
-        syncStemsToTime(0);
-        Object.values(stems.current).forEach((a) => a.play());
-      } else {
-        setIsPlaying(false);
-      }
+    const elements = stems.current;
+    const handleEnded = (event: Event) => {
+      const channels = activeChannels(elements);
+      if (event.target !== channels[0]) return;
+      channels.forEach(audio => audio.pause());
+      syncStemsToTime(0);
+      if (repeatEnabled) void startMix();
+      else setIsPlaying(false);
     };
-    firstAudioElement.addEventListener("ended", handleEnded);
-    return () => {
-      firstAudioElement.removeEventListener("ended", handleEnded);
-    };
-  }, [repeatEnabled, syncStemsToTime]);
+    const tracks = Object.values(elements);
+    tracks.forEach(audio => audio.addEventListener("ended", handleEnded));
+    return () => tracks.forEach(audio => audio.removeEventListener("ended", handleEnded));
+  }, [repeatEnabled, syncStemsToTime, startMix]);
 
   const handleManualScroll = (_e: React.UIEvent<HTMLDivElement>) => {
     isManualScrollRef.current = true;
@@ -1508,8 +1506,10 @@ function Workspace() {
     }, 3000);
   };
 
-  const handlePlayPause = async () => {
+  const handlePlayPause = async (restart = false) => {
+    if (isCountingIn) { cancelStart(); return; }
     if (isPlaying) {
+      cancelStart();
       Object.values(stems.current).forEach((a) => a.pause());
       setIsPlaying(false);
       return;
@@ -1518,7 +1518,7 @@ function Workspace() {
     // Capture the time we want to start from.
     // If we are currently dragging the slider, use that value.
     // Otherwise, we use the current tracked time.
-    const targetTime = isDragging ? sliderTime : currentTime;
+    const targetTime = restart ? 0 : isDragging ? sliderTime : currentTime;
 
     // If we were dragging, we need to finalize the seek across all stems.
     if (isDragging) {
@@ -1526,15 +1526,21 @@ function Workspace() {
       syncStemsToTime(targetTime);
     }
 
-    // Resume Tone.js AudioContext (required by browser autoplay policy)
-    await toneStart();
-    initAudioPipeline();
+    // Start Web Audio from the user gesture.
+    const request = ++playbackRequest.current;
+    try {
+      await initAudioPipeline();
+      if (request !== playbackRequest.current) return;
+    } catch {
+      setError("The audio device could not start.");
+      return;
+    }
 
     // Count-in logic
     if (countInEnabled) {
       setIsCountingIn(true);
       const bpm = result?.bpm ?? 120;
-      const beatIntervalMs = (60 / bpm) * 1000;
+      const beatIntervalMs = (60 / (bpm * speed)) * 1000;
       let count = 0;
       const interval = setInterval(() => {
         // If metronome is enabled, the scheduler handles clicks.
@@ -1543,28 +1549,23 @@ function Workspace() {
         count++;
         if (count >= 4) {
           clearInterval(interval);
+          countInTimer.current = null;
           setIsCountingIn(false);
           // Final sync before starting playback to ensure all stems are aligned
           syncStemsToTime(targetTime);
-          Object.values(stems.current).forEach((a) => a.play());
-          setIsPlaying(true);
+          void startMix();
         }
       }, beatIntervalMs);
+      countInTimer.current = interval;
       return;
     }
 
-    // Normal play (resume)
-    Object.values(stems.current).forEach((a) => a.play());
-    setIsPlaying(true);
+    await startMix();
   };
 
   const skipToStart = () => {
-    // Explicitly reset to start
     syncStemsToTime(0);
-    // If not playing, we don't auto-start unless preferred.
-    // The previous logic called handlePlayPause(), which we'll keep for consistency
-    // with "restart and play" behavior, but now it will correctly use targetTime=0.
-    if (!isPlaying) handlePlayPause();
+    if (!isPlaying) void handlePlayPause(true);
   };
 
   const seekTime = (offset: number) => {
@@ -1663,6 +1664,7 @@ function Workspace() {
   };
 
   const displayCatalogAudio = (remote: PreviewStatus, signal: AbortSignal, originalOnly = false) => {
+    cancelStart();
     const tracks = originalOnly ? {} : remote.stems ?? {};
     const names = Object.keys(tracks);
     for (const audio of Object.values(stems.current)) {
@@ -1771,7 +1773,7 @@ function Workspace() {
       duration_seconds: summary.durationSeconds,
       chords: summary.chords,
     });
-    if (remote.stems && Object.keys(remote.stems).length === 4) {
+    if (!STRICT_LINK_PREVIEW && remote.stems && Object.keys(remote.stems).length === 4) {
       const stemNames = Object.keys(remote.stems);
       for (const audio of Object.values(stems.current)) {
         audio.pause();
@@ -2038,9 +2040,7 @@ function Workspace() {
         // Restore time and playback
         syncStemsToTime(savedTime);
         if (wasPlaying) {
-          Object.values(stems.current).forEach((a) => {
-            if (a.src) a.play();
-          });
+          await startMix();
         }
       } else {
         setError("Stem separation returned no stems.");
@@ -2160,11 +2160,7 @@ function Workspace() {
   // ─────────────────────────────────────────────────────────────────────────
 
   const updateTranspose = (delta: number) => {
-    setTransposeSteps((prev) => {
-      const next = Math.max(-12, Math.min(12, prev + delta));
-      setTransposeEnabled(next !== 0);
-      return next;
-    });
+    setTransposeSteps(prev => Math.max(-12, Math.min(12, prev + delta)));
   };
 
   // ── Scale data (derived, recomputed on every render) ──────────────────────
@@ -2328,7 +2324,7 @@ function Workspace() {
   }
 
   return (
-    <div className="app-container">
+    <div className="app-container workstation">
       {/* COLUMN 1: LIBRARY */}
       {WORKSPACE_PREVIEW ? (
         <aside className="col-library">
@@ -2339,7 +2335,7 @@ function Workspace() {
               : "This test workspace keeps audio in a separate private bucket. The production library and link imports are not connected."}</p>
             {STRICT_LINK_PREVIEW && <p><a href={CATALOG_SAMPLE_URL} target="_blank" rel="noreferrer">Vocal Sample 37 by Enlia</a>
               {" · "}<a href="https://creativecommons.org/licenses/by/4.0/" target="_blank" rel="noreferrer">CC BY 4.0</a>
-              {" · Locally separated into four modified MP3 stems."}</p>}
+              {" · Optional stems are locally processed derivatives."}</p>}
             <button type="button" className="btn-primary" onClick={async () => {
               localUploadRef.current?.abort();
               for (const audio of Object.values(stems.current)) {
@@ -2648,7 +2644,7 @@ function Workspace() {
                         color: "var(--neon-yellow)",
                       }}
                     >
-                      {result?.key ?? "—"}
+                      —
                     </div>
                   )}
                 </div>
@@ -3116,7 +3112,7 @@ function Workspace() {
                 className="highlight-cyan"
                 style={{ fontSize: "40px", fontWeight: "bold" }}
               >
-                {result?.bpm ? Math.round(result.bpm) : "—"}
+                {result?.bpm ? Math.round(result.bpm * speed) : "—"}
               </span>
               {renderSourceBadge(result?.bpmSource)}
             </div>
@@ -3155,6 +3151,15 @@ function Workspace() {
 
         {/* Transpose & Transport Controls */}
         <div className="glass-panel flex flex-col items-center gap-3">
+          <label className="flex items-center gap-2">
+            Speed
+            <select className="input-dark" aria-label="Playback speed" value={speed}
+              disabled={isCountingIn} onChange={event => setPlaybackSpeed(Number(event.target.value))}>
+              {[0.5, 0.75, 0.9, 1, 1.1, 1.25, 1.5].map(rate => (
+                <option key={rate} value={rate}>{Math.round(rate * 100)}%</option>
+              ))}
+            </select>
+          </label>
           {/* Transpose row */}
           <div className="flex items-center gap-2">
             <span
@@ -3301,7 +3306,6 @@ function Workspace() {
           <div
             className={`panel-content-collapsible ${showStemMixer ? "" : "is-folded"}`}
           >
-            {/* The original track preview is now handled by the global transport (routed through drums) */}
 
             <div className="mixer-grid">
               {result?.extracted_stems &&
@@ -3323,6 +3327,7 @@ function Workspace() {
                         className="vertical-slider"
                         min="1"
                         max="100"
+                        aria-label={stem + " volume"}
                         value={volumes[stem] ?? 80}
                         onChange={(e) =>
                           setMixerVolume(stem, Number(e.target.value))
@@ -3336,12 +3341,16 @@ function Workspace() {
                     <div className="flex gap-1">
                       <button
                         className={`toggle-btn toggle-mute ${mutes[stem] ? "active" : ""}`}
+                        aria-label={"Mute " + stem}
+                        aria-pressed={Boolean(mutes[stem])}
                         onClick={() => toggleMute(stem)}
                       >
                         M
                       </button>
                       <button
                         className={`toggle-btn toggle-solo ${solos[stem] ? "active" : ""}`}
+                        aria-label={"Solo " + stem}
+                        aria-pressed={Boolean(solos[stem])}
                         onClick={() => toggleSolo(stem)}
                       >
                         S
@@ -3351,7 +3360,7 @@ function Workspace() {
                 ))
               ) : nowPlaying &&
                 !result?.extracted_stems &&
-                result?.original_path ? (
+                (result?.original_path || previewJob || nowPlaying.artist === "Local Upload") ? (
                 // If a song is loaded and stems not separated yet, show a placeholder for the original track
                 <div key="original" className="mixer-channel">
                   <span
@@ -3420,6 +3429,7 @@ function Workspace() {
               type="range"
               className="timeline-slider"
               data-testid="timeline-slider"
+              aria-label="Seek"
               min="0"
               max={durationReady ? duration : 0}
               value={isDragging ? sliderTime : currentTime}
@@ -3480,7 +3490,9 @@ function Workspace() {
                 alignItems: "center",
                 justifyContent: "center",
               }}
-              onClick={handlePlayPause}
+              aria-label={isCountingIn ? "Cancel count-in" : isPlaying ? "Pause" : "Play"}
+              disabled={!nowPlaying}
+              onClick={() => void handlePlayPause()}
             >
               {isPlaying ? "⏸" : "▶"}
             </button>

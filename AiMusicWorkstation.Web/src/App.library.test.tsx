@@ -18,11 +18,6 @@ vi.mock("./lib/supabaseClient", () => ({
   supabase: { auth: { getSession: async () => ({ data: { session: auth.session } }) } },
 }));
 vi.mock("@vercel/speed-insights/react", () => ({ SpeedInsights: () => null }));
-vi.mock("tone", () => ({
-  PitchShift: class {},
-  getContext: () => ({ rawContext: {} }),
-  start: async () => {},
-}));
 
 beforeEach(() => {
   window.history.replaceState({}, "", "/app");

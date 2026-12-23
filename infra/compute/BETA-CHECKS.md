@@ -52,3 +52,20 @@ for 19 of 119 unique versions checked, including torch, Starlette, aiohttp
 and Pillow. These include optional dependencies. Reachability and compatible
 patched versions still need validation in an isolated environment before
 release. Never load user-provided model checkpoints.
+
+## Local playback check
+
+Use an isolated Chrome profile with mocked authentication, Edge and private
+Range responses. Play 25 s test tones (440 Hz original and vocals, 110 Hz
+bass). Reject Last to Know, choose the reviewed Enlia link, seek in the
+original, enable vocals then bass, mute, solo, adjust volume and change
+speed to 75%. Check both media clocks after seeking and changing pitch.
+Remove both, replay the original, reselect cached vocals, then loop.
+
+Two simulated separation requests and six local Range responses were seen.
+At 75% speed the analyser measured 439 Hz before transposition and about
+521 / 369 Hz at +3 / -3 semitones. Sampled media clocks differed by at
+most 3 ms in this run. This checks transport and synthetic pitch in Chrome.
+Live signed access, real material, other browsers and long-run drift need
+separate testing. Speed and pitch affect live playback only. WAV export
+applies mixer gains at the original rate and pitch.
