@@ -1,5 +1,5 @@
-const ISOLATED_ORIGIN = "https://oogttovmbltsdoysfqun.supabase.co";
-const ENDPOINT = ISOLATED_ORIGIN + "/functions/v1/workspace-preview";
+import { ENDPOINT, ISOLATED_ORIGIN } from "./deployment";
+
 const MAX_BYTES = 20 * 1024 * 1024;
 const ID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 export const PREVIEW_STEMS = ["vocals", "drums", "bass", "other"] as const;

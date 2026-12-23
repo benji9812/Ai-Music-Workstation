@@ -1,8 +1,8 @@
 import { useEffect, useState, type FormEvent } from "react";
 import type { Session } from "@supabase/supabase-js";
 import { supabase } from "./lib/supabaseClient";
+import { LIBRARY_ORIGIN as PROJECT } from "./lib/deployment";
 
-const PROJECT = "https://rsynmievakeeccdbczqy.supabase.co";
 type Song = { id: string; title: string | null; artist: string | null; bpm: number | null; key: string | null; group_id: string | null };
 type Group = { id: string; name: string };
 type Snapshot = { owner: string; songs: Song[]; groups: Group[]; groupsFailed: boolean; issue: boolean };

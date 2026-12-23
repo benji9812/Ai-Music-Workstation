@@ -7,6 +7,16 @@
 - Engine: Python 3.11 and FFmpeg. For the existing local CUDA setup, first install `torch==2.7.1 torchaudio==2.7.1` from the official PyTorch CUDA 11.8 index as a separate command. For CPU use the official PyTorch CPU index instead. Then install `PythonEngine/requirements.txt` from PyPI, or `requirements-dev.txt` for tests. The constraints file pins known transitives without directly installing them. `requirements-structure.txt` is a separate, unverified optional Linux experiment, not part of quick analysis or the Preview worker.
 - No shared media path: the legacy native player is limited to loopback in explicit LocalMode. Protected Preview uses authenticated owner-filtered state and signed URLs for media. Migrations are explicit; startup auto-migration defaults off and must only be enabled deliberately in disposable environments.
 
+## Frontend target
+
+Set the isolated Preview Supabase URL and public anon key. Use
+`VITE_WORKSPACE_PREVIEW_API=https://oogttovmbltsdoysfqun.supabase.co/functions/v1/workspace-preview`
+and `VITE_WORKSPACE_CATALOG=true` for the link flow. Leave `VITE_API_URL`
+and `VITE_LIBRARY_RECOVERY` unset. Mixed targets stop before auth loads.
+For local gateway development omit the Preview flags and use loopback
+port 5082 with isolated auth. A hosted gateway build needs an explicit
+HTTPS origin. The retired Azure endpoint is disabled.
+
 ## Beta gate before any remote push
 
 1. Confirm exposed sessions and keys have been revoked or rotated at the issuing service. Never paste the values into an issue, report, or configuration file. Cookie exports are not consumed by the engine and are excluded from Git/Docker; removing a path from the Git index does **not** remove old commits.
@@ -20,7 +30,7 @@ No new subscriptions or cloud infrastructure are needed to follow this checklist
 ## Optional analysis
 
 Local file import forwards three independent form choices through the gateway.
-\`tempo\` includes the meter, \`tonality\` estimates key and \`harmony\` estimates
+`tempo` includes the meter, `tonality` estimates key and `harmony` estimates
 chords. The defaults remain enabled for existing clients. Clear all three
 to retain the original and duration only. The protected catalog still uses
 the fixed quick-analysis contract. Opening a library entry does not start
@@ -30,7 +40,7 @@ structure inference. Lyrics and structure are explicit requests with a
 The default runtime excludes the optional hosted provider clients. A key
 alone cannot authorize an upload. The legacy integration requires the
 separate requirements-providers file, explicit operator authorization
-(\`AMW_ENABLE_GROQ\` or \`AMW_ENABLE_GOOGLE\`), valid credentials, cost approval
+(`AMW_ENABLE_GROQ` or `AMW_ENABLE_GOOGLE`), valid credentials, cost approval
 and provider validation. Keep them disabled for the beta. Missing models
 or services must report unavailable. The loopback container requires a
 worker in the same network namespace. It is not a public HTTP service.

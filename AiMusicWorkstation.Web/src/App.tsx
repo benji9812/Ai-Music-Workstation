@@ -1,4 +1,5 @@
 import React from "react";
+import { deployment } from "./lib/deployment";
 import { createPitchBus } from "./lib/pitch";
 import { SpeedInsights } from "@vercel/speed-insights/react";
 import "./index.css";
@@ -399,11 +400,7 @@ function SongStructurePanel({
   );
 }
 
-const API_URL =
-  import.meta.env.VITE_API_URL ||
-  (import.meta.env.DEV
-    ? "http://localhost:5082"
-    : "https://aimusicworkstation-api-e5eyc7b2bgemh5en.swedencentral-01.azurewebsites.net");
+const API_URL = deployment?.gateway ?? "";
 
 export const getActiveLyricIndex = (
   lyrics: LyricSegment[],
