@@ -85,3 +85,33 @@ audio and delayed mocked analysis sought to 11.324 s during processing and
 continued to 12.914 s after analysis completed, with one active channel.
 It also observed two simulated separation requests, six HTTP 206 responses,
 no browser exceptions and a maximum sampled mix drift of 1 ms at 75% speed.
+
+## Repeat the local browser check
+
+From the review worktree, use Node 24, Chrome, FFmpeg and a test-only
+installation of playwright-core (the test was run with 1.58.2). Set the
+module path in `AIMW_PLAYWRIGHT_MODULE` if it is installed outside the repo.
+Use a fresh output directory for `AIMW_SCREENSHOT_DIR` or leave that variable
+unset for a generated temporary directory. The script generates and removes
+three synthetic audio files. All browser responses are intercepted.
+
+```powershell
+$env:VITE_SUPABASE_URL = 'https://oogttovmbltsdoysfqun.supabase.co'
+$env:VITE_SUPABASE_ANON_KEY = 'synthetic-browser-fixture'
+$env:VITE_WORKSPACE_PREVIEW_API = "$env:VITE_SUPABASE_URL/functions/v1/workspace-preview"
+$env:VITE_WORKSPACE_CATALOG = 'true'
+$env:VITE_LIBRARY_RECOVERY = 'false'
+$env:VITE_API_URL = ''
+$env:AIMW_OFFLINE_TEST_BUILD = '1'
+Push-Location AiMusicWorkstation.Web
+npm run build
+Pop-Location
+node infra/compute/workspace-preview/local-browser-smoke.cjs
+```
+
+Open the screenshots from the test output. The browser check includes the
+rejected link, early playback while analysis is pending, two synthetic job
+requests, original/selected/cache playback, tempo and pitch, seeking and
+looping. It does not involve a cloud session or GPU. The local bundle uses
+an inert API key and must stay local. For the real protected Preview,
+configure only the isolated project and its public key per CLEAN-BETA.md.
