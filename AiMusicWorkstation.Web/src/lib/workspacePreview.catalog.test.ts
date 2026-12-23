@@ -22,6 +22,19 @@ describe("verified catalog links", () => {
     expect(fetch.mock.calls[1][0]).toMatch(/\/split-status\?jobId=/);
   });
 
+  it("does not report a private grant for another job as ready during analysis", async () => {
+    const onReady = vi.fn();
+    vi.stubGlobal("fetch", vi.fn()
+      .mockResolvedValueOnce(Response.json({jobId: JOB, status: "queued"}))
+      .mockResolvedValueOnce(Response.json({
+        jobId: JOB, status: "running", selected: [], stems: {},
+        originalUrl: base + "22222222-2222-2222-2222-222222222222/input.wav?token=fixture",
+      })));
+    await expect(runCatalogPreview(CATALOG_SAMPLE_URL, "fixture", new AbortController().signal,
+      vi.fn(), onReady)).rejects.toThrow("private audio URL");
+    expect(onReady).not.toHaveBeenCalled();
+  });
+
   it("fails closed on a Spotify link without a verified matching asset", async () => {
     const fetch = vi.fn().mockResolvedValue(Response.json({error:"exact_version_unverified"},{status:422}));
     vi.stubGlobal("fetch", fetch);

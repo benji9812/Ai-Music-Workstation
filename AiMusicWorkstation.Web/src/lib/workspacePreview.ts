@@ -181,22 +181,32 @@ export async function runWorkspacePreview(
 
 export async function runCatalogPreview(
   link: string, token: string, signal: AbortSignal, onProgress: (stage: string) => void,
+  onOriginalReady?: (status: PreviewStatus) => void,
 ): Promise<PreviewStatus> {
   const clean = link.trim();
   if (clean.length === 0 || clean.length > 512) throw new Error(UNVERIFIED_LINK);
   onProgress("Checking the exact source. No substitute will be used.");
   const { jobId } = await call<{ jobId: string }>("/catalog-import", token, signal, {url: clean});
   if (!ID.test(jobId)) throw new Error("Unexpected Preview job.");
-  return waitForPreview(jobId, "quick", token, signal, onProgress, true);
+  return waitForPreview(jobId, "quick", token, signal, onProgress, true, onOriginalReady);
 }
 
 async function waitForPreview(
   jobId: string, mode: WorkspaceMode, token: string, signal: AbortSignal,
   onProgress: (stage: string) => void, split = false,
+  onOriginalReady?: (status: PreviewStatus) => void,
 ): Promise<PreviewStatus> {
   const wait = AbortSignal.any([signal, AbortSignal.timeout(10 * 60 * 1000)]);
+  let originalReported = false;
   while (!wait.aborted) {
     const data = await readPreviewStatus(jobId, token, wait, split);
+    wait.throwIfAborted();
+    // Catalog grants are published by source-ready only after hash verification
+    // and upload. Polling may return a fresh signature for the same object.
+    if (!originalReported && data.originalUrl && onOriginalReady) {
+      originalReported = true;
+      onOriginalReady(data);
+    }
     if (data.status === "failed") throw new Error("The Preview worker could not finish this analysis.");
     if (data.status === "succeeded") {
       const a = data.analysis;

@@ -69,3 +69,19 @@ most 3 ms in this run. This checks transport and synthetic pitch in Chrome.
 Live signed access, real material, other browsers and long-run drift need
 separate testing. Speed and pitch affect live playback only. WAV export
 applies mixer gains at the original rate and pitch.
+
+## Original before analysis
+
+The catalog reports the first owner-scoped signed original grant after the
+worker's verified upload. The browser enables playback immediately and
+polls for analysis independently. No media URL, clock, mixer or playing
+state is reset when analysis arrives. Track selection waits for successful
+analysis because the split RPC requires it. If analysis fails the verified
+original is still available, and switching imports aborts the old poll.
+
+The regression suite covers invalid grants, success while playing, analysis
+failure and replacing a pending import. A local Chrome run with synthetic
+audio and delayed mocked analysis sought to 11.324 s during processing and
+continued to 12.914 s after analysis completed, with one active channel.
+It also observed two simulated separation requests, six HTTP 206 responses,
+no browser exceptions and a maximum sampled mix drift of 1 ms at 75% speed.

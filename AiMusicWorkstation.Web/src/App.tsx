@@ -1684,7 +1684,7 @@ function Workspace() {
   };
 
   const updateCatalogStems = async () => {
-    if (!previewJob || previewJob.owner !== accountId || selectingStems) return;
+    if (!previewJob || previewJob.owner !== accountId || loading || !result || selectingStems) return;
     const controller = localUploadRef.current;
     if (!controller || controller.signal.aborted) return;
     setSelectingStems(true);
@@ -1817,20 +1817,32 @@ function Workspace() {
       audio.pause();
       audio.removeAttribute("src");
     }
+    let originalReady = false;
     try {
       const {data: {session: catalogSession}} = await supabase.auth.getSession();
       if (controller.signal.aborted) return;
       if (catalogSession?.user.id !== accountId) throw new Error("Please sign in again to test this link.");
       const remote = await runCatalogPreview(urlInput, catalogSession.access_token, controller.signal,
-        (stage) => setImportProgress({stage, progress: 0}));
+        (stage) => setImportProgress({stage, progress: 0}),
+        (status) => {
+          if (controller.signal.aborted || localUploadRef.current !== controller) return;
+          originalReady = true;
+          setNowPlaying({title: "Vocal Sample 37", artist: "Enlia"});
+          setPreviewJob({id: status.jobId, owner: accountId});
+          setPickedStems([]);
+          setSavedStems([]);
+          displayCatalogAudio(status, controller.signal, true);
+        });
       if (controller.signal.aborted || localUploadRef.current !== controller || !remote.analysis) return;
-      setNowPlaying({title: "Vocal Sample 37", artist: "Enlia"});
+      // Preserve the media element, mixer, seek position and playback state.
       acceptPreviewResult(remote, accountId);
       setPickedStems(remote.selected ?? []);
       setSavedStems(remote.selected ?? []);
-      displayCatalogAudio(remote,controller.signal,true);
     } catch (e: unknown) {
-      if (!controller.signal.aborted) setError(e instanceof Error ? e.message : "The verified link could not be imported.");
+      if (!controller.signal.aborted) {
+        const message = e instanceof Error ? e.message : "The verified link could not be imported.";
+        setError(originalReady ? "Analysis unavailable. The verified original remains playable. " + message : message);
+      }
     } finally {
       if (!controller.signal.aborted && localUploadRef.current === controller) {
         setLoading(false);
@@ -2891,7 +2903,7 @@ function Workspace() {
         )}
 
         {/* Import Section — collapses to Now Playing bar when a song is loaded */}
-        {nowPlaying && !loading ? (
+        {nowPlaying && (!loading || (STRICT_LINK_PREVIEW && previewJob)) ? (
           <div
             className="glass-panel"
             style={{
@@ -2925,6 +2937,8 @@ function Workspace() {
               onClick={() => {
                 resetAnalysis();
                 localUploadRef.current?.abort();
+                setLoading(false);
+                setImportProgress(null);
                 setSelectingStems(false);
                 setPreviewJob(null);
                 setPickedStems([]);
@@ -3063,7 +3077,10 @@ function Workspace() {
             )}
           </div>
         )}
-        {STRICT_LINK_PREVIEW && previewJob && previewJob.owner === accountId && (
+        {STRICT_LINK_PREVIEW && previewJob && loading && (
+          <p role="status">Original ready. Quick analysis is running…</p>
+        )}
+        {STRICT_LINK_PREVIEW && previewJob && previewJob.owner === accountId && result && !loading && (
           <OptionalStemSelection
             pickedStems={pickedStems}
             savedStems={savedStems}
