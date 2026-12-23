@@ -53,6 +53,7 @@ jobs:
         run: npm run build
         env:
           VITE_SUPABASE_URL: https://oogttovmbltsdoysfqun.supabase.co
+          AIMW_OFFLINE_TEST_BUILD: "1"
           VITE_SUPABASE_ANON_KEY: synthetic-ci-placeholder
           VITE_WORKSPACE_PREVIEW_API: https://oogttovmbltsdoysfqun.supabase.co/functions/v1/workspace-preview
           VITE_WORKSPACE_CATALOG: 'true'

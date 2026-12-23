@@ -11,7 +11,12 @@
 
 Set the isolated Preview Supabase URL and public anon key. Use
 `VITE_WORKSPACE_PREVIEW_API=https://oogttovmbltsdoysfqun.supabase.co/functions/v1/workspace-preview`
-and `VITE_WORKSPACE_CATALOG=true` for the link flow. Leave `VITE_API_URL`
+and `VITE_WORKSPACE_CATALOG=true` for the link flow. Use a publishable
+key from that project. The Vite configuration rejects non-public keys,
+legacy anon JWTs for another Supabase project, and unknown key formats
+before generating a bundle. Offline test builds may set
+`AIMW_OFFLINE_TEST_BUILD=1` with the fixed synthetic CI/browser values.
+Never enable that setting on Vercel. Leave `VITE_API_URL`
 and `VITE_LIBRARY_RECOVERY` unset. Mixed targets stop before auth loads.
 For local gateway development omit the Preview flags and use loopback
 port 5082 with isolated auth. A hosted gateway build needs an explicit
