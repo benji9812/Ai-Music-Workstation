@@ -30,6 +30,19 @@ class AudioRangeTests(unittest.TestCase):
         self.assertEqual(response.headers["content-type"], "audio/mpeg")
         self.assertEqual(response.content, bytes([2, 3, 4, 5]))
 
+    def test_original_range_uses_source_type(self):
+        for suffix, mime in (("WAV", "audio/wav"), ("m4a", "audio/mp4"), ("flac", "audio/flac")):
+            with self.subTest(suffix=suffix):
+                Path(main.UPLOAD_DIR, "track." + suffix).write_bytes(bytes(range(10)))
+                response = self.client.get("/audio/track." + suffix, headers={"Range": "bytes=0-3"})
+                self.assertEqual(response.status_code, 206)
+                self.assertEqual(response.headers["content-type"], mime)
+                self.assertEqual(response.content, bytes(range(4)))
+
+    def test_non_audio_uploads_are_never_served(self):
+        Path(main.UPLOAD_DIR, "config.json").write_text("{}")
+        self.assertEqual(self.client.get("/audio/config.json").status_code, 404)
+
     def test_out_of_range_request_returns_416(self):
         response = self.client.get("/audio/track.mp3", headers={"Range": "bytes=10-"})
 

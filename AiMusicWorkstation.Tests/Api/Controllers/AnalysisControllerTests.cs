@@ -96,6 +96,34 @@ public class AnalysisControllerTests
             await controller.GetAudio("track.mp3", Config, CreateFactory(controller), configuration));
     }
 
+    [Theory]
+    [InlineData("../health")]
+    [InlineData("song/../original.mp3")]
+    [InlineData("song/%2e%2e/test.mp3")]
+    [InlineData("song//track.mp3")]
+    [InlineData("song\\track.mp3")]
+    [InlineData("file?name=.mp3")]
+    [InlineData("track.json")]
+    public async Task GetAudio_RejectsInvalidLocalPathsBeforeForwarding(string path)
+    {
+        var controller = CreateController(_ => throw new InvalidOperationException("Unexpected upstream call."));
+        Assert.IsType<NotFoundResult>(
+            await controller.GetAudio(path, Config, CreateFactory(controller), LocalAudioConfiguration(controller)));
+    }
+
+    [Fact]
+    public async Task GetAudio_AllowsNestedGeneratedStems()
+    {
+        var controller = CreateController(request =>
+        {
+            Assert.Equal("/audio/htdemucs/song_1234/bass.mp3", request.RequestUri!.AbsolutePath);
+            return AudioResponse(HttpStatusCode.OK, [1]);
+        });
+        await controller.GetAudio("htdemucs/song_1234/bass.mp3", Config, CreateFactory(controller),
+            LocalAudioConfiguration(controller));
+        Assert.Equal(new byte[] { 1 }, ReadResponseBody(controller));
+    }
+
     private static IConfiguration LocalAudioConfiguration(AnalysisController controller)
     {
         controller.HttpContext.Connection.RemoteIpAddress = IPAddress.Loopback;

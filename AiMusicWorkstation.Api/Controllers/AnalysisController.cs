@@ -221,6 +221,20 @@ public class AnalysisController : ControllerBase
         return Content(response, "application/json");
     }
 
+    private static bool IsAudioPath(string path)
+    {
+        if (string.IsNullOrEmpty(path) || path.Length > 1024) return false;
+        foreach (var segment in path.Split('/'))
+        {
+            if (segment.Length is 0 or > 255 || segment.EndsWith('.') ||
+                !segment.All(c => char.IsAsciiLetterOrDigit(c) || c is '_' or '-' or '.'))
+                return false;
+        }
+        return Path.GetExtension(path).ToLowerInvariant() is
+            ".mp3" or ".wav" or ".m4a" or ".mp4" or ".ogg" or ".flac" or ".webm"
+            or ".aac" or ".opus" or ".aif" or ".aiff" or ".wma";
+    }
+
     // GET /api/analysis/audio/{path}
     [AllowAnonymous]
     [HttpGet("audio/{*path}")]
@@ -236,12 +250,14 @@ public class AnalysisController : ControllerBase
             HttpContext.Connection.RemoteIpAddress is not { } address ||
             !IPAddress.IsLoopback(address) ||
             !Uri.TryCreate(config.BaseUrl, UriKind.Absolute, out var upstream) ||
-            !upstream.IsLoopback)
+            !upstream.IsLoopback || upstream.Scheme is not ("http" or "https") ||
+            upstream.UserInfo.Length != 0 || upstream.Query.Length != 0 ||
+            upstream.Fragment.Length != 0 || !IsAudioPath(path))
         {
             return NotFound();
         }
 
-        var client = clientFactory.CreateClient();
+        using var client = clientFactory.CreateClient("LocalAudio");
         using var upstreamRequest = new HttpRequestMessage(
             HttpMethod.Get,
             $"{config.BaseUrl.TrimEnd('/')}/audio/{path}");

@@ -137,16 +137,25 @@ app.add_middleware(
 )
 
 
+AUDIO_TYPES = {
+    ".mp3": "audio/mpeg", ".wav": "audio/wav", ".flac": "audio/flac",
+    ".mp4": "audio/mp4", ".m4a": "audio/mp4", ".webm": "audio/webm",
+    ".ogg": "audio/ogg", ".opus": "audio/ogg", ".aac": "audio/aac",
+    ".aiff": "audio/aiff", ".aif": "audio/aiff", ".wma": "audio/x-ms-wma",
+}
+
+
 @app.get("/audio/{filename}")
 async def get_audio_upload(filename: str):
     """Serve original audio files from UPLOAD_DIR with range support."""
-    file_path = resolve_uploaded_audio_path(filename)
+    media_type = AUDIO_TYPES.get(Path(filename).suffix.lower())
+    file_path = resolve_uploaded_audio_path(filename) if media_type else None
     if not file_path:
         raise HTTPException(status_code=404, detail="File not found")
 
     return FileResponse(
         file_path,
-        media_type="audio/mpeg",
+        media_type=media_type,
         headers={"Accept-Ranges": "bytes"},
     )
 

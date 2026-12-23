@@ -73,6 +73,13 @@ builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
 
 // Services
 builder.Services.AddControllers();
+builder.Services.AddHttpClient("LocalAudio")
+    .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler
+    {
+        AllowAutoRedirect = false,
+        UseCookies = false,
+        UseProxy = false
+    });
 // Generera OpenAPI-dokument (krävs för Scalar)
 builder.Services.AddOpenApi();
 
