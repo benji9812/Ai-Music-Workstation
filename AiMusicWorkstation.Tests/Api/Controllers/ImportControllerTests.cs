@@ -18,6 +18,30 @@ namespace AiMusicWorkstation.Tests.Api.Controllers;
 
 public class ImportControllerTests
 {
+    [Fact]
+    public void LegacyUrlRoutes_RejectBeforeContactingEngineOrLibrary()
+    {
+        var repository = new Mock<ILibraryRepository>(MockBehavior.Strict);
+        var controller = CreateController(repository, "{}");
+        var action = typeof(ImportController).GetMethod(nameof(ImportController.RejectUnverifiedImport))!;
+        var paths = action.GetCustomAttributes(typeof(HttpPostAttribute), false)
+            .Cast<HttpPostAttribute>().Select(attribute => attribute.Template).Order().ToArray();
+        Assert.Equal(new[] { "start", "start-analyze-quick-job", "youtube" }, paths);
+        var denied = Assert.IsType<UnprocessableEntityObjectResult>(controller.RejectUnverifiedImport());
+        Assert.Contains("exact_version_unverified", JsonSerializer.Serialize(denied.Value));
+        repository.VerifyNoOtherCalls();
+    }
+
+    [Theory]
+    [InlineData("https://open.spotify.com/track/1o4Pf2GIMDCD7ifIM2yI77?si=test", "1o4Pf2GIMDCD7ifIM2yI77")]
+    [InlineData("https://open.spotify.com/intl-se/track/1ku1Igf3nHvGkYmROV0rfH", "1ku1Igf3nHvGkYmROV0rfH")]
+    [InlineData("https://open.spotify.com.example.org/track/1ku1Igf3nHvGkYmROV0rfH", null)]
+    [InlineData("https://open.spotify.com/track/1ku1Igf3nHvGkYmROV0rfH/other", null)]
+    public void SpotifyIds_AreOnlyMetadataIdentifiers(string link, string? expected)
+    {
+        Assert.Equal(expected, SmartImporter.ExtractSpotifyId(link));
+    }
+
     private const string JobId = "job-123";
     private static readonly Guid UserA = Guid.Parse("11111111-1111-1111-1111-111111111111");
     private static readonly Guid UserB = Guid.Parse("22222222-2222-2222-2222-222222222222");

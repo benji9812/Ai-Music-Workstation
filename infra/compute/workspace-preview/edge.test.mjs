@@ -206,3 +206,20 @@ test("catalog claim grants only a lease and original upload; completion requires
   const done = await handler(localWorker("source-ready", {jobId,leaseId}));
   assert.equal(done.status,200);
 });
+
+test("optional-stem import blocks unverified masters before job reservation", async () => {
+  const calls = [];
+  const handler = makeHandler({...config, splitOrigin:webOrigin}, mockFetch(path => {
+    calls.push(path);
+    assert.ok(path.endsWith("_allowed"));
+    return true;
+  }));
+  for (const id of ["1o4Pf2GIMDCD7ifIM2yI77", "1ku1Igf3nHvGkYmROV0rfH"]) {
+    const response = await handler(browser("catalog-import", {
+      body: {url: "https://open.spotify.com/track/" + id},
+    }));
+    assert.equal(response.status, 422);
+    assert.deepEqual(await response.json(), {error: "exact_version_unverified"});
+  }
+  assert.ok(calls.every(path => path.endsWith("_allowed")));
+});

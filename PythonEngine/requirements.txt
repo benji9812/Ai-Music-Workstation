@@ -21,4 +21,3 @@ torchaudio==2.7.1
 # Optional at runtime, used by the legacy endpoints when configured
 google-genai==1.70.0
 groq==1.2.0
-yt-dlp==2026.3.17

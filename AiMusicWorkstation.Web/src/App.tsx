@@ -11,7 +11,6 @@ import { useAuthStore } from "./store/authStore";
 import { WORKSPACE_PREVIEW, STRICT_LINK_PREVIEW, CATALOG_SAMPLE_URL, runCatalogPreview,
   runWorkspacePreview, readPreviewStatus, selectPreviewStems, type PreviewStem, type PreviewStatus, type WorkspaceMode } from "./lib/workspacePreview";
 import { useLibrary } from "./lib/useLibrary";
-import { pollJob, type JobStatus } from "./lib/pollJob";
 import { applyLiveStemGain, calculateStemGain } from "./mixerGain";
 import {
   buildSavedProjectState,
@@ -858,11 +857,8 @@ export default function App() {
   const [showNewGroupInput, setShowNewGroupInput] = useState(false);
   const [newGroupName, setNewGroupName] = useState("");
   const [urlInput, setUrlInput] = useState("");
-  const importRef = useRef<AbortController | null>(null);
   const localUploadRef = useRef<AbortController | null>(null);
   const localAudioUrlRef = useRef<string | null>(null);
-  const resumableImport = useRef<{ id: string; accountId: string } | null>(null);
-  const [canResumeImport, setCanResumeImport] = useState(false);
   const projectLoadTokenRef = useRef(0);
   const projectLoadAbortRef = useRef<AbortController | null>(null);
 
@@ -918,12 +914,9 @@ export default function App() {
 
   useEffect(() => {
     return () => {
-      importRef.current?.abort();
-      importRef.current = null;
       localUploadRef.current?.abort();
       if (localAudioUrlRef.current) URL.revokeObjectURL(localAudioUrlRef.current);
       localAudioUrlRef.current = null;
-      resumableImport.current = null;
       projectLoadAbortRef.current?.abort();
     };
   }, [accountId]);
@@ -1266,14 +1259,6 @@ export default function App() {
     localUploadRef.current?.abort();
     if (localAudioUrlRef.current) URL.revokeObjectURL(localAudioUrlRef.current);
     localAudioUrlRef.current = null;
-    if (importRef.current) {
-      importRef.current.abort();
-      importRef.current = null;
-      setLoading(false);
-      setImportProgress(null);
-    }
-    resumableImport.current = null;
-    setCanResumeImport(false);
     projectLoadAbortRef.current?.abort();
     const abortController = new AbortController();
     projectLoadAbortRef.current = abortController;
@@ -1382,114 +1367,6 @@ export default function App() {
     } finally {
       if (projectLoadTokenRef.current === loadToken) {
         setIsStructureLoading(false);
-      }
-    }
-  };
-
-  const handleYoutubeImport = async (resume = false) => {
-    if (!accountId || (!resume && !urlInput)) return;
-    const existing = resumableImport.current;
-    if (resume && (!existing || existing.accountId !== accountId)) return;
-    importRef.current?.abort();
-    const controller = new AbortController();
-    importRef.current = controller;
-    setCanResumeImport(false);
-    if (!resume) resumableImport.current = null;
-    setLoading(true);
-    setError(null);
-    setImportProgress({ stage: "⏳ Starting import...", progress: 0 });
-
-    try {
-      let jobId = existing?.id;
-      if (!resume) {
-        const response = await authFetch(`${API_URL}/api/import/start-analyze-quick-job`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ url: urlInput }),
-          signal: controller.signal,
-        });
-        if (!response.ok) throw new Error(`Could not start import (HTTP ${response.status}).`);
-        const data = await response.json();
-        if (data.status === "error" || typeof data.job_id !== "string" || !data.job_id) {
-          throw new Error("Could not start import.");
-        }
-        jobId = data.job_id;
-      }
-      if (!jobId || controller.signal.aborted) return;
-      resumableImport.current = { id: jobId, accountId };
-      const statusData = await pollJob<AnalysisResult>({
-        request: (signal) => authFetch(`${API_URL}/api/import/status/${encodeURIComponent(jobId)}`, { signal }),
-        onProgress: (status: JobStatus<AnalysisResult>) => setImportProgress({
-          stage: status.stage || "...",
-          progress: status.progress ?? 0,
-        }),
-        signal: controller.signal,
-      });
-      if (controller.signal.aborted) return;
-      resumableImport.current = null;
-      if (statusData.status !== "done" || !statusData.result) {
-        throw new Error(statusData.error || "Import did not complete.");
-      }
-
-      const data: AnalysisResult = statusData.result;
-      setResult({ ...data, original_path: data.original_path });
-      const trackTitle = data.title || "Unknown Track";
-      const trackArtist = data.artist || "Unknown Artist";
-      setNowPlaying({ title: trackTitle, artist: trackArtist });
-      setCurrentProjectId(null);
-      setUrlInput("");
-
-      const originalPathOnServer = data.original_path;
-      setStructure(null);
-      setIsPlaying(false);
-      setCurrentTime(0);
-      setSliderTime(0);
-      if (localAudioUrlRef.current) URL.revokeObjectURL(localAudioUrlRef.current);
-      localAudioUrlRef.current = null;
-
-      // Set duration from the quick analysis result
-      if (data.duration_seconds && data.duration_seconds > 0) {
-        durationGuardRef.current = data.duration_seconds;
-        setDuration(data.duration_seconds);
-        setDurationReady(true);
-      }
-
-      // Load the original track for playback
-      Object.values(stems.current).forEach((audio) => (audio.src = ""));
-      if (originalPathOnServer) {
-        const originalEl = stems.current.original;
-        setDurationReady(false);
-        const onLocalMetadata = () => {
-          const rawDuration = originalEl.duration;
-          if (Number.isFinite(rawDuration) && rawDuration > 0) {
-            durationGuardRef.current = rawDuration;
-            setDuration(rawDuration);
-            setDurationReady(true);
-          }
-          originalEl.removeEventListener("loadedmetadata", onLocalMetadata);
-        };
-        originalEl.addEventListener("loadedmetadata", onLocalMetadata);
-
-        originalEl.src = `${API_URL}/api/analysis/audio/${originalPathOnServer}`;
-        setVolumes({ original: 80 });
-        setMutes({ original: false });
-        setSolos({ original: false });
-      } else {
-        setVolumes({});
-        setMutes({});
-        setSolos({});
-      }
-
-    } catch (e: unknown) {
-      if (!controller.signal.aborted) {
-        setError(e instanceof Error ? e.message : "Import failed.");
-        setCanResumeImport(Boolean(resumableImport.current));
-      }
-    } finally {
-      if (importRef.current === controller) {
-        importRef.current = null;
-        setLoading(false);
-        setImportProgress(null);
       }
     }
   };
@@ -2048,7 +1925,6 @@ export default function App() {
 
   const handleCatalogImport = async () => {
     if (!STRICT_LINK_PREVIEW || !accountId || loading || selectingStems) return;
-    importRef.current?.abort();
     localUploadRef.current?.abort();
     projectLoadAbortRef.current?.abort();
     const controller = new AbortController();
@@ -2094,10 +1970,6 @@ export default function App() {
 
   const analyzeFile = async (selectedFile: File) => {
     if (!accountId) return;
-    importRef.current?.abort();
-    importRef.current = null;
-    resumableImport.current = null;
-    setCanResumeImport(false);
     projectLoadAbortRef.current?.abort();
     projectLoadTokenRef.current++;
     localUploadRef.current?.abort();
@@ -3149,12 +3021,6 @@ export default function App() {
           </div>
         )}
 
-        {canResumeImport && (
-          <button className="btn-primary" disabled={loading} onClick={() => handleYoutubeImport(true)}>
-            Resume import status
-          </button>
-        )}
-
         {/* Import Section — collapses to Now Playing bar when a song is loaded */}
         {nowPlaying && !loading && !isStructureLoading ? (
           <div
@@ -3279,30 +3145,8 @@ export default function App() {
                     <p>Use a test file you own, up to 20 MiB. It stays in the isolated private Preview project.</p>
                   </div>
                 ) : (
-                <div className="flex gap-2 mb-2">
-                  <input
-                    type="text"
-                    className="input-dark"
-                    placeholder="Paste YouTube or Spotify Link here..."
-                    value={urlInput}
-                    onChange={(e) => setUrlInput(e.target.value)}
-                    onKeyDown={(e) =>
-                      e.key === "Enter" && handleYoutubeImport()
-                    }
-                  />
-                  <button
-                    className="btn-accent"
-                    style={{
-                      background: "rgba(255,0,0,0.1)",
-                      color: "#ff4444",
-                      borderColor: "#ff4444",
-                    }}
-                    onClick={() => handleYoutubeImport()}
-                    disabled={loading}
-                  >
-                    ⬇ DOWNLOAD
-                  </button>
-                </div>
+                  <p>Links require a verified licensed recording in the private Preview.
+                    Open an audio file you have permission to use.</p>
                 )}
                 <input
                   type="file"

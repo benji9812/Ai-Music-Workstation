@@ -24,8 +24,5 @@
 	  </PackageReference>
 	  <PackageReference Include="Npgsql.EntityFrameworkCore.PostgreSQL" Version="10.0.1" />
 	  <PackageReference Include="SpotifyAPI.Web" Version="7.4.2" />
-	  <!-- Patch the AngleSharp transitive dependency of YoutubeExplode (GHSA-pgww-w46g-26qg). -->
-	  <PackageReference Include="AngleSharp" Version="1.5.2" />
-	  <PackageReference Include="YoutubeExplode" Version="6.6.0" />
 	</ItemGroup>
 </Project>

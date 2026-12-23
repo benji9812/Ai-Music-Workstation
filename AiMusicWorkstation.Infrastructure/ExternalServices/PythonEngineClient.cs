@@ -60,36 +60,6 @@ public class PythonEngineClient
         return await response.Content.ReadAsStringAsync();
     }
 
-    public async Task<string> ImportUrlAsync(string url)
-    {
-        if (!await _manager.EnsureRunningAsync())
-            return "{\"status\":\"error\",\"message\":\"Python engine not reachable\"}";
-        var response = await _client.PostAsJsonAsync("import-url", new { url });
-        if (!response.IsSuccessStatusCode)
-            return $"{{\"status\":\"error\",\"message\":\"Job not found or engine restarted\",\"code\":{(int)response.StatusCode}}}";
-        return await response.Content.ReadAsStringAsync();
-    }
-
-    public async Task<string> StartImportJobAsync(string url)
-    {
-        if (!await _manager.EnsureRunningAsync())
-            return "{\"status\":\"error\",\"message\":\"Python engine not reachable\"}";
-        var response = await _client.PostAsJsonAsync("import-url-async", new { url });
-        if (!response.IsSuccessStatusCode)
-            return $"{{\"status\":\"error\",\"message\":\"Job not found or engine restarted\",\"code\":{(int)response.StatusCode}}}";
-        return await response.Content.ReadAsStringAsync();
-    }
-
-    public async Task<string> StartAnalyzeQuickJobAsync(string url)
-    {
-        if (!await _manager.EnsureRunningAsync())
-            return "{\"status\":\"error\",\"message\":\"Python engine not reachable\"}";
-        var response = await _client.PostAsJsonAsync("start-analyze-quick-job", new { url });
-        if (!response.IsSuccessStatusCode)
-            return $"{{\"status\":\"error\",\"message\":\"Job not found or engine restarted\",\"code\":{(int)response.StatusCode}}}";
-        return await response.Content.ReadAsStringAsync();
-    }
-
     public async Task<string> StartLyricsJobAsync(string filePath)
     {
         if (!await _manager.EnsureRunningAsync())

@@ -26,3 +26,9 @@ A web workspace for practicing and analysing music. Import an approved recording
 Vercel hosts the web app. Supabase Preview holds test authentication, queue state and private audio assets. Jobs run on a local GPU worker that connects out; the Python engine is on loopback only. The endpoint contract can support a different worker later without changing the frontend.
 
 The strict Preview accepts one rights-reviewed Audius recording. It is not a Spotify downloader and does not search for alternative recordings. The old Azure backend is not part of this design. Do not commit credentials, private audio, signed file URLs or machine-local environment files. See [SECURITY.md](SECURITY.md) for containment and release rules.
+
+The supported link flow runs through the isolated catalog. The older Python
+and gateway URL routes return HTTP 422 without reading a remote source or
+creating jobs. Spotify IDs may identify metadata only. Local files, existing
+library playback and the approved Enlia fixture remain separate paths.
+See [beta checkpoints](infra/compute/BETA-CHECKS.md).

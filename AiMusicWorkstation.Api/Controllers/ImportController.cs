@@ -6,7 +6,6 @@ using AiMusicWorkstation.Shared.Dto;
 using Microsoft.AspNetCore.Mvc;
 using System.Text.Json;
 using System.Text.Json.Nodes;
-using System.Net.Http;
 using Microsoft.AspNetCore.Authorization;
 using System.Security.Claims;
 
@@ -41,87 +40,18 @@ public class ImportController : ControllerBase
         return null;
     }
 
+    // Retain the old paths for clients, but never forward a user URL to the engine.
     [HttpPost("youtube")]
-    public async Task<IActionResult> ImportFromUrl([FromBody] ImportRequest request)
-    {
-        if (string.IsNullOrEmpty(request?.Url))
-            return BadRequest(new { status = "error", message = "URL missing" });
-
-        var userId = GetUserId();
-        try
-        {
-            _logger.LogInformation("ImportFromUrl: delegating to Python Engine for {Url}", request.Url);
-
-            // Delegate everything to Python Engine (which has yt-dlp installed)
-            var resultJson = await _pythonClient.ImportUrlAsync(request.Url);
-
-            try
-            {
-                using var doc = JsonDocument.Parse(resultJson);
-                var root = doc.RootElement;
-                if (root.TryGetProperty("status", out var statusProp) && statusProp.GetString() == "success")
-                {
-                    string title = root.TryGetProperty("title", out var titleProp) && titleProp.ValueKind != JsonValueKind.Null ? titleProp.GetString() ?? "Unknown Track" : "Unknown Track";
-                    string artist = root.TryGetProperty("artist", out var artistProp) && artistProp.ValueKind != JsonValueKind.Null ? artistProp.GetString() ?? "Unknown Artist" : "Unknown Artist";
-                    double bpm = root.TryGetProperty("bpm", out var bpmProp) ? bpmProp.GetDouble() : 120.0;
-                    string key = root.TryGetProperty("key", out var keyProp) && keyProp.ValueKind != JsonValueKind.Null ? keyProp.GetString() ?? "C" : "C";
-                    string stemsPath = root.TryGetProperty("stems_path", out var stemsProp) && stemsProp.ValueKind != JsonValueKind.Null ? stemsProp.GetString() ?? "" : "";
-                    int timeSig = root.TryGetProperty("time_signature", out var timeSigProp) ? timeSigProp.GetInt32() : 4;
-                    double durationSeconds = root.TryGetProperty("duration_seconds", out var durationProp) ? durationProp.GetDouble() : 180.0;
-
-                    var project = new SongProject
-                    {
-                        Id = Guid.NewGuid().ToString(),
-                        Title = title,
-                        Artist = artist,
-                        Bpm = bpm,
-                        Key = key,
-                        StemsPath = stemsPath,
-                        OriginalPath = "",
-                        Duration = TimeSpan.FromSeconds(durationSeconds),
-                        TimeSignature = timeSig,
-                        Genre = "Uncategorized",
-                        DateAdded = DateTime.Now,
-                        BpmSource = DataSource.Analysis,
-                        KeySource = DataSource.Analysis,
-                        TimeSigSource = DataSource.Analysis,
-                        UserId = userId
-                    };
-
-                    await _repository.AddAsync(project);
-                    await _repository.SaveAsync();
-
-                    _logger.LogInformation("Saved imported song project to database: {Title} ({Id}) for user {UserId}", project.Title, project.Id, userId);
-                }
-            }
-            catch (Exception dbEx)
-            {
-                _logger.LogError(dbEx, "Failed to parse Python response or save SongProject to database");
-            }
-
-            return Content(resultJson, "application/json");
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Failed to import url: {Url}", request.Url);
-            return StatusCode(500, new { status = "error", message = ex.Message });
-        }
-    }
     [HttpPost("start")]
-    public async Task<IActionResult> StartImportAsync([FromBody] ImportRequest request)
+    [HttpPost("start-analyze-quick-job")]
+    public IActionResult RejectUnverifiedImport()
     {
-        if (string.IsNullOrEmpty(request?.Url))
-            return BadRequest(new { status = "error", message = "URL missing" });
-        try
+        return UnprocessableEntity(new
         {
-            var resultJson = await _pythonClient.StartImportJobAsync(request.Url);
-            return Content(resultJson, "application/json");
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Failed to start async import for {Url}", request.Url);
-            return StatusCode(500, new { status = "error", message = ex.Message });
-        }
+            status = "error",
+            error_code = "exact_version_unverified",
+            message = "No verified licensed recording is available here. Open a file you have rights to use."
+        });
     }
 
     [HttpGet("status/{jobId}")]
@@ -279,23 +209,6 @@ public class ImportController : ControllerBase
             ? result
             : fallback;
     }
-    [HttpPost("start-analyze-quick-job")]
-    public async Task<IActionResult> StartAnalyzeQuickJob([FromBody] ImportRequest request)
-    {
-        if (string.IsNullOrEmpty(request?.Url))
-            return BadRequest(new { status = "error", message = "URL missing" });
-        try
-        {
-            var resultJson = await _pythonClient.StartAnalyzeQuickJobAsync(request.Url);
-            return Content(resultJson, "application/json");
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Failed to start async quick analysis for {Url}", request.Url);
-            return StatusCode(500, new { status = "error", message = ex.Message });
-        }
-    }
-
     [HttpPost("start-lyrics-job")]
     public async Task<IActionResult> StartLyricsJob([FromBody] LyricsRequest request)
     {
@@ -387,12 +300,6 @@ public class ImportController : ControllerBase
             return false;
         }
     }
-}
-
-public class ImportRequest
-{
-    public string Url { get; set; } = string.Empty;
-    public string? FilePath { get; set; }
 }
 
 public class LyricsRequest

@@ -13,7 +13,7 @@ export const STRICT_LINK_PREVIEW = WORKSPACE_PREVIEW &&
   import.meta.env.VITE_WORKSPACE_CATALOG === "true";
 export const CATALOG_SAMPLE_URL =
   "https://audius.co/Enlia/enlia-free-royalty-free-vocal-sample-37-cmin-120bpm";
-export const UNVERIFIED_LINK = "Exact version could not be verified. No substitute was downloaded.";
+export const UNVERIFIED_LINK = "No licensed source has been verified for this exact recording. No substitute was downloaded.";
 
 export type WorkspaceMode = "quick" | "stems";
 export type PreviewAnalysis = {
