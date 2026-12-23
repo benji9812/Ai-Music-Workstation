@@ -1,9 +1,15 @@
 // @vitest-environment jsdom
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import App from "./App";
 
 const auth = vi.hoisted(() => {
+  // This suite exercises gateway uploads even when the shell builds the isolated catalog.
+  vi.stubEnv("VITE_WORKSPACE_PREVIEW_API", "");
+  vi.stubEnv("VITE_WORKSPACE_CATALOG", "false");
+  vi.stubEnv("VITE_LIBRARY_RECOVERY", "false");
+  vi.stubEnv("VITE_SUPABASE_URL", "https://oogttovmbltsdoysfqun.supabase.co");
+  vi.stubEnv("VITE_API_URL", "http://127.0.0.1:5082");
   vi.stubGlobal("AudioContext", class {});
 
   const session = { user: { id: "local-test-user" }, access_token: "mock-test-token" };
@@ -18,6 +24,8 @@ vi.mock("./lib/supabaseClient", () => ({
   supabase: { auth: { getSession: async () => ({ data: { session: auth.session } }) } },
 }));
 vi.mock("@vercel/speed-insights/react", () => ({ SpeedInsights: () => null }));
+
+afterAll(() => { vi.unstubAllEnvs(); });
 
 beforeEach(() => {
   window.history.replaceState({}, "", "/app");
@@ -91,7 +99,7 @@ describe("local file quick analysis", () => {
     await waitFor(() => expect(Upload.last?.send).toHaveBeenCalledTimes(1));
     const sent = Upload.last.send.mock.calls[0][0] as FormData;
     expect([sent.get("tempo"), sent.get("tonality"), sent.get("harmony")]).toEqual(["true", "true", "false"]);
-    expect(Upload.last.open).toHaveBeenCalledWith("POST", expect.stringContaining("/api/import/analyze-quick"), true);
+    expect(Upload.last.open).toHaveBeenCalledWith("POST", "http://127.0.0.1:5082/api/import/analyze-quick", true);
 
     act(() => { Upload.last.onload?.(); Upload.last.onloadend?.(); });
     expect(screen.getByText("Quick analysis complete. Not saved to your library.")).toBeTruthy();
