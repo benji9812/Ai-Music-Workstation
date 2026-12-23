@@ -33,13 +33,30 @@ export type PreviewStatus = {
   selectionStatus?: "queued" | "running" | "succeeded" | "failed" | null;
 };
 
-export function previewSignedUrl(value: unknown, writing = false): string {
-  if (typeof value !== "string") throw new Error("Missing private audio URL.");
+type Asset =
+  | { kind: "original"; jobId: string; extension?: string; upload?: boolean }
+  | { kind: "stem"; name: string; parentId?: string };
+
+function previewSignedUrl(value: unknown, asset: Asset): string {
+  const invalid = () => new Error("Invalid private audio URL.");
+  if (typeof value !== "string" || value.length > 8192 || /[\\\s#]/.test(value)) throw invalid();
   const url = new URL(value);
-  const prefix = writing ? "/storage/v1/object/upload/sign/" : "/storage/v1/object/sign/";
-  if (url.origin !== ISOLATED_ORIGIN || url.username || url.password || url.hash ||
-      !url.pathname.startsWith(prefix) || !url.searchParams.get("token")) {
-    throw new Error("Invalid private audio URL.");
+  const route = asset.kind === "original" && asset.upload ? "upload/sign" : "sign";
+  const prefix = '/storage/v1/object/' + route + '/aimw-workspace-preview/';
+  if (url.origin !== ISOLATED_ORIGIN || url.username || url.password ||
+      !url.pathname.startsWith(prefix) || url.searchParams.size !== 1 ||
+      !url.searchParams.get("token") || value !== url.href) throw invalid();
+
+  const parts = url.pathname.slice(prefix.length).split("/");
+  if (asset.kind === "original") {
+    if (parts.length !== 2 || parts[0] !== asset.jobId ||
+        !/^input\.(mp3|wav|m4a|mp4|ogg|flac|webm)$/.test(parts[1]) ||
+        (asset.extension && parts[1] !== "input." + asset.extension)) throw invalid();
+  } else {
+    // Split selections may combine previously completed child jobs.
+    if (parts.length !== 3 || !ID.test(parts[0]) || !ID.test(parts[1]) ||
+        (asset.parentId && parts[0] !== asset.parentId) ||
+        parts[2] !== asset.name + ".mp3") throw invalid();
   }
   return url.href;
 }
@@ -94,12 +111,18 @@ export async function readPreviewStatus(jobId: string, token: string, signal: Ab
   if (!ID.test(jobId)) throw new Error("Invalid Preview job.");
   const data = await call<PreviewStatus>(`/${split ? "split-status" : "status"}?jobId=${encodeURIComponent(jobId)}`, token, signal);
   if (!data || data.jobId !== jobId) throw new Error("Unexpected Preview job.");
-  if (data.originalUrl) data.originalUrl = previewSignedUrl(data.originalUrl);
+  if (data.originalUrl || data.status === "succeeded") {
+    data.originalUrl = previewSignedUrl(data.originalUrl, {
+      kind: "original", jobId, extension: split ? "wav" : undefined,
+    });
+  }
   if (data.stems) {
     const valid: Record<string, string> = {};
     for (const [stem, url] of Object.entries(data.stems)) {
       if (!CORE.has(stem)) throw new Error("Unexpected stem returned.");
-      valid[stem] = previewSignedUrl(url);
+      valid[stem] = previewSignedUrl(url, {
+        kind: "stem", name: stem, parentId: split ? undefined : jobId,
+      });
     }
     data.stems = valid;
   }
@@ -117,7 +140,13 @@ export async function selectPreviewStems(jobId: string, selected: PreviewStem[],
   const wait = AbortSignal.any([signal, AbortSignal.timeout(10 * 60 * 1000)]);
   while (!wait.aborted) {
     const data = await readPreviewStatus(jobId, token, wait, true);
-    if (!pending || data.selectionStatus === "succeeded") return data;
+    if (!pending || data.selectionStatus === "succeeded") {
+      if (data.status !== "succeeded" || data.selected?.length !== selected.length ||
+          selected.some(stem => !data.selected?.includes(stem))) {
+        throw new Error("The track selection changed. Reload your private mix.");
+      }
+      return data;
+    }
     if (data.selectionStatus === "failed") throw new Error("Separation could not finish. The original and previous tracks are still available.");
     await delay(2500,wait);
   }
@@ -139,7 +168,9 @@ export async function runWorkspacePreview(
   form.append("cacheControl", "0");
   form.append("", file);
   onProgress("Uploading to private Preview storage…");
-  const put = await fetch(previewSignedUrl(uploadUrl, true), {
+  const put = await fetch(previewSignedUrl(uploadUrl, {
+    kind: "original", jobId, upload: true, extension: file.name.split(".").pop()?.toLowerCase(),
+  }), {
     method: "PUT", body: form, credentials: "omit", redirect: "error",
     signal: AbortSignal.any([signal, AbortSignal.timeout(120000)]),
   });

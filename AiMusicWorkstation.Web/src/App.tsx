@@ -3055,6 +3055,10 @@ export default function App() {
               style={{ fontSize: 11, color: "#aaa", whiteSpace: "nowrap" }}
               onClick={() => {
                 localUploadRef.current?.abort();
+                setSelectingStems(false);
+                setPreviewJob(null);
+                setPickedStems([]);
+                setSavedStems([]);
                 if (localAudioUrlRef.current) URL.revokeObjectURL(localAudioUrlRef.current);
                 localAudioUrlRef.current = null;
                 for (const audio of Object.values(stems.current)) {
