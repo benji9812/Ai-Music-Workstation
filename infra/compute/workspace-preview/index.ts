@@ -10,6 +10,7 @@ const SIGNED_SECONDS = 180;
 const ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const HEX64 = /^[0-9a-f]{64}$/;
 const WEB = /^https:\/\/[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.vercel\.app$/;
+const SPLIT_PREVIEW = /^https:\/\/ai-music-workstation-preview-probe-[a-z0-9-]+-aimusicworkstation\.vercel\.app$/;
 const MIME: Record<string, readonly string[]> = {
   ".mp3": ["audio/mpeg", "audio/mp3"],
   ".wav": ["audio/wav", "audio/x-wav", "audio/wave", "audio/vnd.wave"],
@@ -28,6 +29,7 @@ type Config = {
   webOrigin?: string;
   catalogOrigin?: string;
   splitOrigin?: string;
+  nextSplitOrigin?: string;
   anonKey?: string;
   roleKey?: string;
   workerDigest?: string;
@@ -104,7 +106,7 @@ function normalizeAnalysis(value: unknown) {
     chords: chords.map((entry) => {
       const chord = object(entry);
       if (!finiteNumber(chord.time, 0, duration + 0.5) || typeof chord.chord !== "string" ||
-          !/^[A-Za-z0-9 #b:/()+°ø-]{1,24}$/.test(chord.chord)) {
+          !/^[A-Za-z0-9 #b:/()+\u00b0\u00f8-]{1,24}$/.test(chord.chord)) {
         throw new Rejected(400, "bad_analysis");
       }
       return {time: chord.time, chord: chord.chord};
@@ -149,6 +151,11 @@ export function makeHandler(config: Config, http: typeof fetch = fetch) {
   const webOrigin = config.webOrigin ?? "";
   const catalogOrigin = approvedWebOrigin(config.catalogOrigin ?? "") ? config.catalogOrigin! : "";
   const splitOrigin = approvedWebOrigin(config.splitOrigin ?? "") ? config.splitOrigin! : "";
+  // Permit the existing protected build and exactly one reviewed replacement
+  // during the handoff. No branch/domain wildcard is used for requests.
+  const nextSplitOrigin = config.nextSplitOrigin ?? "";
+  const splitOrigins = [splitOrigin, SPLIT_PREVIEW.test(nextSplitOrigin) && approvedWebOrigin(nextSplitOrigin) ? nextSplitOrigin : ""]
+    .filter(Boolean);
   const disabled = origin !== ISOLATED_ORIGIN || !approvedWebOrigin(webOrigin) ||
     !config.anonKey || !config.roleKey || !HEX64.test(config.workerDigest ?? "");
   const roleHeaders = {
@@ -288,7 +295,7 @@ export function makeHandler(config: Config, http: typeof fetch = fetch) {
 
   return async function handle(req: Request) {
     const requestOrigin = req.headers.get("origin");
-    const cors = requestOrigin && [webOrigin,catalogOrigin,splitOrigin].includes(requestOrigin) ? requestOrigin : false;
+    const cors = requestOrigin && [webOrigin,catalogOrigin,...splitOrigins].includes(requestOrigin) ? requestOrigin : false;
     try {
       if (disabled) throw new Rejected(503, "unavailable");
       if (requestOrigin !== null && !cors) throw new Rejected(403, "origin_denied");
@@ -317,7 +324,7 @@ export function makeHandler(config: Config, http: typeof fetch = fetch) {
 
       const owner = await browserUser(req);
       if (["catalog-import","split-status","select-stems"].includes(action)) {
-        if (!splitOrigin || requestOrigin !== splitOrigin) throw new Rejected(403,"origin_denied");
+        if (!requestOrigin || !splitOrigins.includes(requestOrigin)) throw new Rejected(403,"origin_denied");
         if (action === "catalog-import") {
           const b = await readBody(req);
           if (b.url !== CATALOG_LINK) throw new Rejected(422,"exact_version_unverified");
@@ -421,6 +428,7 @@ if (typeof Deno !== "undefined") {
     webOrigin: Deno.env.get("AIMW_WORKSPACE_WEB_ORIGIN") ?? "__WEB_ORIGIN__",
     catalogOrigin: Deno.env.get("AIMW_WORKSPACE_CATALOG_ORIGIN") ?? "__CATALOG_ORIGIN__",
     splitOrigin: Deno.env.get("AIMW_WORKSPACE_SPLIT_ORIGIN") ?? "__SPLIT_ORIGIN__",
+    nextSplitOrigin: Deno.env.get("AIMW_WORKSPACE_NEXT_SPLIT_ORIGIN"),
     anonKey: Deno.env.get("SUPABASE_ANON_KEY"),
     roleKey: Deno.env.get("SUPABASE_SERVICE_ROLE_KEY"),
     workerDigest: Deno.env.get("AIMW_WORKSPACE_WORKER_SHA256") ?? "__WORKER_DIGEST__",

@@ -261,3 +261,39 @@ test("running catalog exposes the verified original only to its owner", async ()
   assert.deepEqual(await other.json(),{error:"not_found"});
   assert.equal(grants,1);
 });
+
+test("the replacement origin is exact and the old protected split remains available", async () => {
+  const next = "https://ai-music-workstation-preview-probe-review123-aimusicworkstation.vercel.app";
+  const sibling = next.replace("review123", "unapproved");
+  const handler = makeHandler({...config, splitOrigin:webOrigin, nextSplitOrigin:next}, mockFetch((path, body) => {
+    if (path.endsWith("_allowed")) return true;
+    if (path.endsWith("_prepare_split")) {
+      assert.deepEqual(body, {p_owner:userA});
+      return {...job,status:"queued"};
+    }
+    assert.fail("Unexpected backend call");
+  }));
+  const body = {url:"https://audius.co/Enlia/enlia-free-royalty-free-vocal-sample-37-cmin-120bpm"};
+  for (const origin of [webOrigin,next]) {
+    const response = await handler(browser("catalog-import",{origin,body}));
+    assert.equal(response.status,200);
+    assert.equal(response.headers.get("Access-Control-Allow-Origin"),origin);
+  }
+  for (const origin of [sibling,"https://ai-music-workstation.vercel.app"]) {
+    assert.equal((await handler(browser("catalog-import",{origin,body}))).status,403);
+  }
+  const invalid = makeHandler({...config, splitOrigin:webOrigin, nextSplitOrigin:"https://example.vercel.app"},
+    () => assert.fail("Invalid replacement must be denied before backend"));
+  assert.equal((await invalid(browser("catalog-import",{origin:"https://example.vercel.app",body}))).status,403);
+});
+
+test("diminished chord metadata survives exact UTF-8-independent validation", async () => {
+  const analysis = {durationSeconds:8,bpm:120,key:"C major",timeSignature:null,
+    chords:[{time:0,chord:"C\u00b0"},{time:2,chord:"D\u00f8"}]};
+  const handler = makeHandler(config,mockFetch((path, body) => {
+    assert.ok(path.endsWith("_finish"));
+    assert.deepEqual(body.p_analysis,analysis);
+    return {...job,status:"succeeded"};
+  }));
+  assert.equal((await handler(localWorker("finish",{jobId,leaseId,analysis}))).status,200);
+});
