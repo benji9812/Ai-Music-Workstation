@@ -47,3 +47,29 @@ a supervisor. Allow only outbound access to the isolated HTTPS endpoints
 and approved provider. Provision the worker token at runtime. Start with
 a health check and one synthetic job, verify the lease, cleanup and HTTP 206,
 then enable bounded polling. No browser endpoint or database change is needed.
+
+## Verified local model artifacts
+
+The worker executes `PythonEngine/verified_demucs.py` through the engine.
+There is no runtime model download. Keep approved checkpoints provisioned
+in the Torch hub checkpoints directory or set `AMW_DEMUCS_MODEL_DIR` to an
+absolute directory shared by the engine's read-only model store. For Docker,
+mount this directory read-only and use a separate writable runtime.
+The official Demucs file list and HTTPS model host supply:
+
+| Model | Checkpoint | Bytes | SHA-256 |
+| --- | --- | ---: | --- |
+| htdemucs | 955717e8-8726e21a.th | 84141911 | 8726e21a993978c7ba086d3872e7608d7d5bfca646ca4aca459ffda844faa8b4 |
+| htdemucs_6s | 5c90dfd2-34c22ccb.th | 54996327 | 34c22ccb381c6f9fdbf324f04e1e2fe21aaaf293f5ded163a162697ff9a02ddd |
+
+Both were independently downloaded over verified HTTPS on 2026-12-23
+from `https://dl.fbaipublicfiles.com/demucs/hybrid_transformer/` and
+the first hash matched the existing cached model. Only the exact bytes
+are accepted. The loader reads its verified private temporary copy and
+rejects missing or changed models before deserialization. The temporary
+copy does not persist after loading. No model file belongs in Git.
+
+These are trusted serialized Python model packages; this restriction
+contains the checkpoint attack path but does not remediate PyTorch's
+other published advisories. See [the PyTorch advisory](https://github.com/pytorch/pytorch/security/advisories/GHSA-63cw-57p8-fm3p)
+and the [upstream model list](https://github.com/facebookresearch/demucs/blob/main/demucs/remote/files.txt).

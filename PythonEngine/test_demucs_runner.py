@@ -40,6 +40,7 @@ class DemucsRunnerTests(unittest.TestCase):
         for key in ("stdin", "stdout", "stderr"):
             self.assertEqual(kwargs[key], subprocess.DEVNULL)
         self.assertEqual(cmd[-2:], ["--", str(self.audio)])
+        self.assertEqual(Path(cmd[1]).name, "verified_demucs.py")
         folder = Path(
             cmd[cmd.index("-o") + 1], cmd[cmd.index("-n") + 1], self.audio.stem
         )
@@ -174,6 +175,14 @@ class DemucsRunnerTests(unittest.TestCase):
                     with self.assertRaisesRegex(RuntimeError, "busy"):
                         main.run_demucs(str(self.audio), ["vocals"])
                     proc.assert_not_called()
+
+    def test_unverified_checkpoint_is_reported_without_publishing(self):
+        failed = subprocess.CompletedProcess([], main.UNVERIFIED_MODEL_EXIT)
+        with patch.object(main.subprocess, "run", return_value=failed):
+            with self.assertRaisesRegex(RuntimeError, "checkpoint missing or failed verification"):
+                main.run_demucs(str(self.audio), ["vocals"])
+        self.assertEqual(list(self.out.iterdir()), [])
+        self.encode.assert_not_called()
 
     def test_incomplete_child_output_keeps_existing_files(self):
         existing = self.out / "htdemucs" / self.audio.stem

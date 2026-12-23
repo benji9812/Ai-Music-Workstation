@@ -14,6 +14,7 @@ def profile_child(report: Path, args: list[str]) -> None:
     """Instrument the pinned Demucs CLI only inside the synthetic benchmark."""
     started = time.perf_counter()
     import demucs.separate as cli
+    from verified_demucs import get_model_from_args
 
     timings = {"imports_s": time.perf_counter() - started}
 
@@ -26,7 +27,7 @@ def profile_child(report: Path, args: list[str]) -> None:
         return timed
 
     with (
-        patch.object(cli, "get_model_from_args", measure("model_load_s", cli.get_model_from_args)),
+        patch.object(cli, "get_model_from_args", measure("model_load_s", get_model_from_args)),
         patch.object(cli, "load_track", measure("decode_s", cli.load_track)),
         patch.object(cli, "apply_model", measure("inference_s", cli.apply_model)),
         patch.object(cli, "save_audio", measure("pcm_write_s", cli.save_audio)),
@@ -43,7 +44,8 @@ def run(seconds: int) -> None:
     if int(config.stdout.splitlines()[0]) < 1400:
         raise SystemExit("At least 1400 MiB of free GPU memory is required for this test.")
     # No provider keys or records are needed, and no model should be downloaded.
-    if not (Path.home() / ".cache/torch/hub/checkpoints/955717e8-8726e21a.th").is_file():
+    model_dir = Path(os.getenv("AMW_DEMUCS_MODEL_DIR", Path.home() / ".cache/torch/hub/checkpoints"))
+    if not (model_dir / "955717e8-8726e21a.th").is_file():
         raise SystemExit("The htdemucs weights must already be cached.")
     os.environ.update({
         "AMW_DEMUCS_DEVICE": "cuda", "AMW_DEMUCS_SEGMENT": "3", "AMW_DEMUCS_SHIFTS": "0",
@@ -72,8 +74,8 @@ def run(seconds: int) -> None:
             launch = subprocess.run
 
             def profile(cmd, **kwargs):
-                if cmd[:3] == [sys.executable, "-m", "demucs"]:
-                    cmd = [sys.executable, __file__, "--profile-child", str(report), *cmd[3:]]
+                if cmd[0] == sys.executable and Path(cmd[1]).name == "verified_demucs.py":
+                    cmd = [sys.executable, __file__, "--profile-child", str(report), *cmd[2:]]
                 return launch(cmd, **kwargs)
 
             with patch.object(main.subprocess, "run", side_effect=profile):

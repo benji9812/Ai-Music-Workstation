@@ -47,6 +47,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
+from verified_demucs import UNVERIFIED_MODEL_EXIT
 
 warnings.filterwarnings("ignore")
 
@@ -651,8 +652,7 @@ def run_demucs(
         ) as stage:
             cmd = [
                 sys.executable,
-                "-m",
-                "demucs",
+                str(BASE_DIR / "verified_demucs.py"),
                 "-n",
                 model,
                 "-o",
@@ -675,6 +675,8 @@ def run_demucs(
                 )
             except subprocess.TimeoutExpired:
                 raise RuntimeError("Stem separation timed out.") from None
+            if completed.returncode == UNVERIFIED_MODEL_EXIT:
+                raise RuntimeError("Approved Demucs checkpoint missing or failed verification.")
             if completed.returncode != 0:
                 raise RuntimeError(f"Demucs exited with code {completed.returncode}.")
             log_step(f"Demucs {model} finished in {time.perf_counter() - started:.2f}s")
