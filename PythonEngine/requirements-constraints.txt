@@ -68,7 +68,7 @@ pooch==1.9.0
 propcache==0.4.1
 proto-plus==1.27.2
 protobuf==5.29.6
-pyasn1==0.6.3
+pyasn1==0.6.5
 pyasn1_modules==0.4.2
 pycparser==3.0
 pydantic-extra-types==2.11.0
