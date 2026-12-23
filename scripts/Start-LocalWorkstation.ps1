@@ -46,13 +46,15 @@ if (-not (Test-Path -LiteralPath $python)) { throw 'Create the PythonEngine venv
 if ($EngineOnly -and ($UseExistingSupabase -or $CheckDatabase)) {
     throw 'Database options are only available for the full local app.'
 }
+$previewUrl = 'https://oogttovmbltsdoysfqun.supabase.co'
 if ($UseExistingSupabase) {
     $profilePath = Join-Path $env:LOCALAPPDATA 'AiMusicWorkstation/supabase-local.json'
     if (-not (Test-Path -LiteralPath $profilePath)) { throw 'Local Supabase profile not found.' }
     $profile = Get-Content -LiteralPath $profilePath -Raw | ConvertFrom-Json
     if ($profile.url -notmatch '^https://[a-z0-9]+\.supabase\.co/?$' -or
         $profile.key -notmatch '^(sb_publishable_|eyJ)') { throw 'Invalid project URL or public frontend key.' }
-    $env:VITE_SUPABASE_URL = $profile.url.TrimEnd('/')
+    if ($profile.url.TrimEnd('/') -cne $previewUrl) { throw 'Only the isolated Preview profile may be used locally.' }
+    $env:VITE_SUPABASE_URL = $previewUrl
     $env:VITE_SUPABASE_ANON_KEY = $profile.key
     $env:Supabase__AuthAuthority = $env:VITE_SUPABASE_URL + '/auth/v1'
     if (-not $env:ConnectionStrings__DefaultConnection) {
@@ -70,6 +72,8 @@ if (-not $EngineOnly) {
     $required = @('ConnectionStrings__DefaultConnection', 'Supabase__AuthAuthority', 'VITE_SUPABASE_URL', 'VITE_SUPABASE_ANON_KEY')
     $missing = @($required | Where-Object { -not [Environment]::GetEnvironmentVariable($_) })
     if ($missing.Count) { throw ('Set local/test configuration in this shell first: ' + ($missing -join ', ')) }
+    if ($env:VITE_SUPABASE_URL.TrimEnd('/') -cne $previewUrl) { throw 'Only the isolated Preview project may be used locally.' }
+    $env:VITE_SUPABASE_URL = $previewUrl
     $authUrl = $env:Supabase__AuthAuthority.TrimEnd('/')
     $expectedAuth = $env:VITE_SUPABASE_URL.TrimEnd('/') + '/auth/v1'
     if ($authUrl -ne $expectedAuth) { throw 'The frontend and gateway must use the same test Supabase project.' }

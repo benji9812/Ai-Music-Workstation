@@ -1,3 +1,4 @@
+using AiMusicWorkstation.Api;
 using System.Security.Claims;
 using AiMusicWorkstation.Infrastructure.ExternalServices;
 using AiMusicWorkstation.Infrastructure.Persistence;
@@ -14,7 +15,7 @@ builder.Configuration.AddJsonFile("appsettings.json", optional: true, reloadOnCh
 builder.Configuration.AddJsonFile($"appsettings.{builder.Environment.EnvironmentName}.json", optional: true, reloadOnChange: true);
 builder.Configuration.AddEnvironmentVariables();
 
-// Azure App Service port-binding
+// Optional hosted gateway port binding
 var port = builder.Configuration["PORT"] ?? Environment.GetEnvironmentVariable("PORT");
 bool usesPortBinding = !string.IsNullOrWhiteSpace(port);
 bool localMode = builder.Configuration.GetValue<bool>("LocalMode");
@@ -41,12 +42,7 @@ builder.Services.AddCors(options =>
 });
 // === ===
 
-// Authentication: Preview can point to its own test project.
-var authAuthority = (builder.Configuration["Supabase:AuthAuthority"]
-    ?? "https://rsynmievakeeccdbczqy.supabase.co/auth/v1").TrimEnd('/');
-if (!Uri.TryCreate(authAuthority, UriKind.Absolute, out var authorityUri)
-    || authorityUri.Scheme != Uri.UriSchemeHttps)
-    throw new InvalidOperationException("Supabase:AuthAuthority must be an HTTPS URL.");
+var authAuthority = WorkspaceTarget.Authority(builder.Configuration["Supabase:AuthAuthority"], localMode);
 
 builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
     .AddJwtBearer(options =>
@@ -83,13 +79,15 @@ builder.Services.AddOpenApi();
 var connectionString = builder.Configuration.GetConnectionString("DefaultConnection")
     ?? builder.Configuration["DATABASE_URL"]
     ?? builder.Configuration["SUPABASE_CONNECTION_STRING"];
-connectionString = NormalizeConnectionString(connectionString);
+connectionString = NormalizeConnectionString(connectionString, !localMode);
 
 if (string.IsNullOrWhiteSpace(connectionString))
 {
     throw new InvalidOperationException(
         "Database connection string not configured. Set ConnectionStrings:DefaultConnection, DATABASE_URL, or SUPABASE_CONNECTION_STRING.");
 }
+
+connectionString = WorkspaceTarget.Database(connectionString, authAuthority);
 
 if (builder.Configuration.GetValue<bool>("CheckLocalDatabase"))
 {
@@ -178,7 +176,7 @@ app.MapGet("/health", () => Results.Ok(new { status = "healthy", timestamp = Dat
 
 app.Run();
 
-static string? NormalizeConnectionString(string? connectionString)
+static string? NormalizeConnectionString(string? connectionString, bool useHostedPooler)
 {
     if (string.IsNullOrWhiteSpace(connectionString))
     {
@@ -193,7 +191,7 @@ static string? NormalizeConnectionString(string? connectionString)
             var connBuilder = new NpgsqlConnectionStringBuilder(connectionString);
             var connHost = connBuilder.Host;
             var connUsername = connBuilder.Username;
-            if (!string.IsNullOrEmpty(connHost))
+            if (useHostedPooler && !string.IsNullOrEmpty(connHost))
             {
                 if (connHost.StartsWith("db.", StringComparison.OrdinalIgnoreCase) && connHost.EndsWith(".supabase.co", StringComparison.OrdinalIgnoreCase))
                 {
@@ -228,7 +226,7 @@ static string? NormalizeConnectionString(string? connectionString)
     var host = uri.Host;
     var username = userInfo.Length > 0 ? Uri.UnescapeDataString(userInfo[0]) : string.Empty;
 
-    if (host.StartsWith("db.", StringComparison.OrdinalIgnoreCase) && host.EndsWith(".supabase.co", StringComparison.OrdinalIgnoreCase))
+    if (useHostedPooler && host.StartsWith("db.", StringComparison.OrdinalIgnoreCase) && host.EndsWith(".supabase.co", StringComparison.OrdinalIgnoreCase))
     {
         var parts = host.Split('.');
         if (parts.Length == 4)

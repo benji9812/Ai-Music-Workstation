@@ -17,6 +17,16 @@ For local gateway development omit the Preview flags and use loopback
 port 5082 with isolated auth. A hosted gateway build needs an explicit
 HTTPS origin. The retired Azure endpoint is disabled.
 
+## Gateway target
+
+Set `Supabase__AuthAuthority` explicitly. LocalMode requires the isolated
+Preview URL with `/auth/v1`. The gateway checks the effective database
+before pinging, migrating or opening connections. Use an isolated local
+database, the exact Preview database host or its pooler with a matching
+project suffix on the role. LocalMode preserves the configured database
+host. Use an explicit pooler address for IPv4-only clients. Do not copy
+production credentials into the test environment.
+
 ## Beta gate before any remote push
 
 1. Confirm exposed sessions and keys have been revoked or rotated at the issuing service. Never paste the values into an issue, report, or configuration file. Cookie exports are not consumed by the engine and are excluded from Git/Docker; removing a path from the Git index does **not** remove old commits.
