@@ -1,0 +1,4 @@
+# Optional provider clients for an explicitly authorized legacy installation.
+-r requirements.txt
+google-genai==1.70.0
+groq==1.2.0

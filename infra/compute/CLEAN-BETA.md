@@ -16,3 +16,21 @@
 5. Keep the existing private Preview/prod separate. Only after a verified clean beta, plan explicit Auth/Storage ownership, quotas, expired links, worker recovery, deployment and database rollback.
 
 No new subscriptions or cloud infrastructure are needed to follow this checklist.
+
+## Optional analysis
+
+Local file import forwards three independent form choices through the gateway.
+\`tempo\` includes the meter, \`tonality\` estimates key and \`harmony\` estimates
+chords. The defaults remain enabled for existing clients. Clear all three
+to retain the original and duration only. The protected catalog still uses
+the fixed quick-analysis contract. Opening a library entry does not start
+structure inference. Lyrics and structure are explicit requests with a
+15-second start deadline and a two-minute status limit.
+
+The default runtime excludes the optional hosted provider clients. A key
+alone cannot authorize an upload. The legacy integration requires the
+separate requirements-providers file, explicit operator authorization
+(\`AMW_ENABLE_GROQ\` or \`AMW_ENABLE_GOOGLE\`), valid credentials, cost approval
+and provider validation. Keep them disabled for the beta. Missing models
+or services must report unavailable. The loopback container requires a
+worker in the same network namespace. It is not a public HTTP service.

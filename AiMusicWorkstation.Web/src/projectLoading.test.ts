@@ -1,7 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
   buildSavedProjectState,
-  buildStructureRequest,
   loadAudioMetadata,
   selectProjectAudioSource,
   type SongProject,
@@ -111,17 +110,5 @@ describe("saved project loading", () => {
     await expect(loaded).resolves.toBeNull();
   });
 
-  it("only regenerates missing structure with a positive duration", () => {
-    expect(buildStructureRequest(project(), 90)).toBeNull();
-    expect(buildStructureRequest(project({ sections: [] }), 0)).toBeNull();
-    expect(buildStructureRequest(project({ sections: [] }), undefined)).toBeNull();
-    expect(buildStructureRequest(project({ sections: [] }), 93.5)).toEqual({
-      artist: "Artist",
-      title: "Original song",
-      duration: 93.5,
-      projectId: "project-1",
-      filePath: "imports/original.mp3",
-    });
-  });
 
 });

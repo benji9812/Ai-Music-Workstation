@@ -11,10 +11,10 @@ import { useAuthStore } from "./store/authStore";
 import { WORKSPACE_PREVIEW, STRICT_LINK_PREVIEW, CATALOG_SAMPLE_URL, runCatalogPreview,
   runWorkspacePreview, readPreviewStatus, selectPreviewStems, type PreviewStem, type PreviewStatus, type WorkspaceMode } from "./lib/workspacePreview";
 import { useLibrary } from "./lib/useLibrary";
+import { runAnalysisJob } from "./lib/pollJob";
 import { applyLiveStemGain, calculateStemGain } from "./mixerGain";
 import {
   buildSavedProjectState,
-  buildStructureRequest,
   isValidDuration,
   loadAudioMetadata,
   selectProjectAudioSource,
@@ -26,7 +26,11 @@ type LyricSegment = { start: number; end: number; text: string };
 type ChordEntry = { time: number; chord: string };
 type Section = { label: string; start: number; end: number };
 
+const DEFAULT_STEMS = ["vocals", "drums", "bass", "guitar", "piano", "other"];
+
+type Estimate = "skipped" | "estimated" | "unavailable";
 type AnalysisResult = {
+  analysis_status?: { bpm: Estimate; key: Estimate; chords: Estimate };
   bpm?: number | null;
   bpmSource?: AnalysisSource;
   key?: string | null;
@@ -385,7 +389,7 @@ function SongStructurePanel({
                 marginTop: "20px",
               }}
             >
-              No structure data
+              {WORKSPACE_PREVIEW ? "Structure unavailable in Preview" : "Structure not requested"}
             </div>
           )}
         </div>
@@ -731,19 +735,23 @@ const VolumeInput = ({
 };
 
 export default function App() {
-  const { session, initialized, initialize, signOut } = useAuthStore();
-  const [authMode, setAuthMode] = useState<"landing" | "login" | "register">(
-    "landing",
-  );
-  const [path, setPath] = useState(window.location.pathname);
-
+  const { session, initialize } = useAuthStore();
   useEffect(() => {
+    let disposed = false;
     let cleanup: (() => void) | undefined;
-    (async () => {
-      cleanup = await initialize();
-    })();
-    return () => cleanup?.();
+    void initialize().then(stop => {
+      if (disposed) stop();
+      else cleanup = stop;
+    });
+    return () => { disposed = true; cleanup?.(); };
   }, [initialize]);
+  return <Workspace key={session?.user.id ?? "signed-out"} />;
+}
+
+function Workspace() {
+  const { session, initialized, signOut } = useAuthStore();
+  const [authMode, setAuthMode] = useState<"landing" | "login" | "register">("landing");
+  const [path, setPath] = useState(window.location.pathname);
 
   useEffect(() => {
     const onPopState = () => setPath(window.location.pathname);
@@ -815,17 +823,13 @@ export default function App() {
   const [result, setResult] = useState<AnalysisResult | null>(null);
   const [structure, setStructure] = useState<StructureResult | null>(null);
   const [loading, setLoading] = useState(false);
-  // Tracks the async structure fetch independently so the Song Structure panel
-  // can show a skeleton and the global "ready" state waits for it.
+  const [quickOptions, setQuickOptions] = useState({ tempo: true, tonality: true, harmony: true });
   const [isStructureLoading, setIsStructureLoading] = useState(false);
-  const activeStructureJob = React.useRef<string | null>(null);
-  const structurePollRef = React.useRef<ReturnType<typeof setInterval> | null>(null);
-  
-  // Lyrics polling states
   const [isLyricsLoading, setIsLyricsLoading] = useState(false);
   const [lyricsError, setLyricsError] = useState<string | null>(null);
-  const activeLyricsJob = React.useRef<string | null>(null);
-  const lyricsPollRef = React.useRef<ReturnType<typeof setInterval> | null>(null);
+  const [structureError, setStructureError] = useState<string | null>(null);
+  const structureTask = useRef<AbortController | null>(null);
+  const lyricsTask = useRef<AbortController | null>(null);
 
   const [error, setError] = useState<string | null>(null);
   const [isExporting, setIsExporting] = useState(false);
@@ -921,156 +925,57 @@ export default function App() {
     };
   }, [accountId]);
 
-  useEffect(() => {
-    return () => {
-      if (structurePollRef.current) clearInterval(structurePollRef.current);
-      if (lyricsPollRef.current) clearInterval(lyricsPollRef.current);
-    };
+  useEffect(() => () => {
+    structureTask.current?.abort();
+    lyricsTask.current?.abort();
   }, []);
 
-  const refreshLibrary = () => {
-    fetchLibrary();
+  const resetAnalysis = () => {
+    structureTask.current?.abort();
+    lyricsTask.current?.abort();
+    setIsStructureLoading(false);
+    setIsLyricsLoading(false);
+    setLyricsError(null);
+    setStructureError(null);
   };
 
-  const fetchStructureAsync = async (payload: any) => {
+  const refreshLibrary = () => { fetchLibrary(); };
+
+  const fetchStructureAsync = async (payload: object) => {
+    structureTask.current?.abort();
+    const controller = new AbortController();
+    structureTask.current = controller;
     setIsStructureLoading(true);
-    if (structurePollRef.current) {
-      clearInterval(structurePollRef.current);
-      structurePollRef.current = null;
-    }
-
+    setStructureError(null);
     try {
-      const startResp = await authFetch(`${API_URL}/api/analysis/start-structure-job`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
-      });
-      const startData = await startResp.json();
-      if (!startResp.ok || startData.status === "error") {
-        setIsStructureLoading(false);
-        return;
-      }
-
-      const jobId: string = startData.job_id;
-      activeStructureJob.current = jobId;
-      let attempts = 0;
-      const maxAttempts = 60; // 2 mins at 2s interval
-
-      structurePollRef.current = setInterval(async () => {
-        try {
-          attempts++;
-          const statusResp = await authFetch(`${API_URL}/api/import/status/${jobId}`);
-          const statusData = await statusResp.json();
-
-          if (statusData.status === "done" && statusData.result) {
-            if (structurePollRef.current) {
-              clearInterval(structurePollRef.current);
-              structurePollRef.current = null;
-            }
-            if (activeStructureJob.current === jobId) {
-              setIsStructureLoading(false);
-              if (!statusData.result.error) {
-                setStructure(statusData.result);
-              }
-            }
-          } else if (statusData.status === "error") {
-            if (structurePollRef.current) clearInterval(structurePollRef.current);
-            if (activeStructureJob.current === jobId) {
-              setIsStructureLoading(false);
-            }
-          } else if (attempts >= maxAttempts) {
-            if (structurePollRef.current) clearInterval(structurePollRef.current);
-            if (activeStructureJob.current === jobId) {
-              setIsStructureLoading(false);
-            }
-          }
-        } catch (e) {
-          console.error("Structure poll error", e);
-        }
-      }, 2000);
+      const data = await runAnalysisJob<StructureResult>(
+        authFetch, API_URL, "structure", payload, controller.signal,
+      );
+      if (!data.sections?.length || data.error) throw new Error("No sections found.");
+      if (!controller.signal.aborted) setStructure(data);
     } catch {
-      setIsStructureLoading(false);
+      if (!controller.signal.aborted) setStructureError("Structure unavailable. Check the local model or service.");
+    } finally {
+      if (!controller.signal.aborted) setIsStructureLoading(false);
     }
   };
 
-  const fetchLyricsAsync = async (
-    originalPath: string,
-    projectId: string | null,
-  ) => {
-    if (!originalPath) return;
+  const fetchLyricsAsync = async (filePath: string) => {
+    lyricsTask.current?.abort();
+    const controller = new AbortController();
+    lyricsTask.current = controller;
     setIsLyricsLoading(true);
     setLyricsError(null);
-    if (lyricsPollRef.current) {
-      clearInterval(lyricsPollRef.current);
-      lyricsPollRef.current = null;
-    }
-
     try {
-      const startResp = await authFetch(`${API_URL}/api/import/start-lyrics-job`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ filePath: originalPath }),
-      });
-      const startData = await startResp.json();
-      if (!startResp.ok || startData.status === "error") {
-        setLyricsError(startData.message || "Failed to start lyrics job");
-        setIsLyricsLoading(false);
-        return;
-      }
-
-      const jobId: string = startData.job_id;
-      activeLyricsJob.current = jobId;
-      let attempts = 0;
-      const maxAttempts = 60; // 2 mins at 2s interval
-
-      lyricsPollRef.current = setInterval(async () => {
-        try {
-          attempts++;
-          const statusResp = await authFetch(`${API_URL}/api/import/status/${jobId}`);
-          const statusData = await statusResp.json();
-
-          if (statusData.status === "done" && statusData.result?.lyrics) {
-            if (lyricsPollRef.current) {
-              clearInterval(lyricsPollRef.current);
-              lyricsPollRef.current = null;
-            }
-            if (activeLyricsJob.current === jobId) {
-              setIsLyricsLoading(false);
-              const lyrics = statusData.result.lyrics;
-              setResult((prev) => (prev ? { ...prev, lyrics } : null));
-
-              if (projectId) {
-                try {
-                  await authFetch(`${API_URL}/api/songs/${projectId}/lyrics`, {
-                    method: "PATCH",
-                    headers: { "Content-Type": "application/json" },
-                    body: JSON.stringify({ lyrics }),
-                  });
-                } catch (e) {
-                  console.error("Failed to sync lyrics to server", e);
-                }
-              }
-            }
-          } else if (statusData.status === "error") {
-            if (lyricsPollRef.current) clearInterval(lyricsPollRef.current);
-            if (activeLyricsJob.current === jobId) {
-              setIsLyricsLoading(false);
-              setLyricsError(statusData.error || "Failed to transcribe lyrics");
-            }
-          } else if (attempts >= maxAttempts) {
-            if (lyricsPollRef.current) clearInterval(lyricsPollRef.current);
-            if (activeLyricsJob.current === jobId) {
-              setIsLyricsLoading(false);
-              setLyricsError("Lyrics transcription timed out");
-            }
-          }
-        } catch (e) {
-          console.error("Lyrics poll error", e);
-        }
-      }, 2000);
+      const data = await runAnalysisJob<{ lyrics: LyricSegment[] }>(
+        authFetch, API_URL, "lyrics", { filePath }, controller.signal,
+      );
+      if (!Array.isArray(data.lyrics) || !data.lyrics.length) throw new Error("No lyrics found.");
+      if (!controller.signal.aborted) setResult(prev => prev && ({ ...prev, lyrics: data.lyrics }));
     } catch {
-      setIsLyricsLoading(false);
-      setLyricsError("Failed to initiate lyrics job");
+      if (!controller.signal.aborted) setLyricsError("Lyrics unavailable. Check the transcription service.");
+    } finally {
+      if (!controller.signal.aborted) setIsLyricsLoading(false);
     }
   };
 
@@ -1117,8 +1022,6 @@ export default function App() {
     }
   };
 
-  const DEFAULT_STEMS = ["vocals", "drums", "bass", "guitar", "piano", "other"];
-
   const stems = useRef<Record<string, HTMLAudioElement>>({});
   const stemObjectUrls = useRef<Record<string, string>>({});
 
@@ -1131,7 +1034,14 @@ export default function App() {
         });
       }
     });
-  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+    const channels = stems.current;
+    return () => {
+      for (const audio of Object.values(channels)) {
+        audio.pause();
+        audio.removeAttribute("src");
+      }
+    };
+  }, []);
 
   const loadStemsFromPath = async (
     stemsMap: Record<string, string>,
@@ -1256,6 +1166,9 @@ export default function App() {
   };
 
   const loadProject = async (p: SongProject) => {
+    resetAnalysis();
+    setLoading(false);
+    setImportProgress(null);
     localUploadRef.current?.abort();
     if (localAudioUrlRef.current) URL.revokeObjectURL(localAudioUrlRef.current);
     localAudioUrlRef.current = null;
@@ -1309,7 +1222,7 @@ export default function App() {
       setVolumes({ original: 80 });
       setMutes({ original: false });
       setSolos({ original: false });
-      const metadataReady = loadAudioMetadata(
+      void loadAudioMetadata(
         originalEl,
         audioSource.url,
         (mediaDuration) => {
@@ -1320,10 +1233,6 @@ export default function App() {
         },
         abortController.signal,
       );
-      if (p.sections.length === 0 && savedState.fallbackDuration === null) {
-        await metadataReady;
-        if (projectLoadTokenRef.current !== loadToken) return;
-      }
     } else {
       Object.values(stems.current).forEach((audio) => (audio.src = ""));
       setVolumes({});
@@ -1331,44 +1240,6 @@ export default function App() {
       setSolos({});
     }
 
-    const structureRequest = buildStructureRequest(p, durationGuardRef.current);
-    if (!structureRequest) return;
-
-    setIsStructureLoading(true);
-    try {
-      const structureRes = await authFetch(
-        `${API_URL}/api/analysis/structure`,
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(structureRequest),
-          signal: abortController.signal,
-        },
-      );
-
-      const structureData = structureRes.ok
-        ? ((await structureRes.json()) as StructureResult)
-        : null;
-
-      if (projectLoadTokenRef.current !== loadToken) return;
-
-      if (
-        structureData &&
-        !structureData.error &&
-        structureData.sections &&
-        structureData.sections.length > 0
-      ) {
-        setStructure(structureData);
-      }
-    } catch (e) {
-      if (!abortController.signal.aborted) {
-        console.error("Failed to load project data", e);
-      }
-    } finally {
-      if (projectLoadTokenRef.current === loadToken) {
-        setIsStructureLoading(false);
-      }
-    }
   };
 
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -1925,6 +1796,7 @@ export default function App() {
 
   const handleCatalogImport = async () => {
     if (!STRICT_LINK_PREVIEW || !accountId || loading || selectingStems) return;
+    resetAnalysis();
     localUploadRef.current?.abort();
     projectLoadAbortRef.current?.abort();
     const controller = new AbortController();
@@ -1969,6 +1841,7 @@ export default function App() {
   };
 
   const analyzeFile = async (selectedFile: File) => {
+    resetAnalysis();
     if (!accountId) return;
     projectLoadAbortRef.current?.abort();
     projectLoadTokenRef.current++;
@@ -2054,6 +1927,9 @@ export default function App() {
       };
       const form = new FormData();
       form.append("file", selectedFile);
+      for (const [name, enabled] of Object.entries(quickOptions)) {
+        form.append(name, String(enabled));
+      }
       xhr.send(form);
     } catch (e: unknown) {
       if (localUploadRef.current !== controller || controller.signal.aborted) return;
@@ -3022,7 +2898,7 @@ export default function App() {
         )}
 
         {/* Import Section — collapses to Now Playing bar when a song is loaded */}
-        {nowPlaying && !loading && !isStructureLoading ? (
+        {nowPlaying && !loading ? (
           <div
             className="glass-panel"
             style={{
@@ -3054,6 +2930,7 @@ export default function App() {
               className="btn-icon"
               style={{ fontSize: 11, color: "#aaa", whiteSpace: "nowrap" }}
               onClick={() => {
+                resetAnalysis();
                 localUploadRef.current?.abort();
                 setSelectingStems(false);
                 setPreviewJob(null);
@@ -3149,8 +3026,18 @@ export default function App() {
                     <p>Use a test file you own, up to 20 MiB. It stays in the isolated private Preview project.</p>
                   </div>
                 ) : (
-                  <p>Links require a verified licensed recording in the private Preview.
-                    Open an audio file you have permission to use.</p>
+                  <fieldset className="mb-2">
+                    <legend>Quick analysis</legend>
+                    {(["tempo", "tonality", "harmony"] as const).map(name => (
+                      <label key={name}>
+                        <input type="checkbox" checked={quickOptions[name]}
+                          onChange={event => setQuickOptions({ ...quickOptions, [name]: event.target.checked })} />
+                        {{ tempo: "BPM and meter", tonality: "Key", harmony: "Chords" }[name]}{" "}
+                      </label>
+                    ))}
+                    <p>Open a file you have permission to use. Clear all three to skip analysis.
+                      Links require a verified source in the private Preview.</p>
+                  </fieldset>
                 )}
                 <input
                   type="file"
@@ -3195,12 +3082,18 @@ export default function App() {
           />
         )}
         {result && nowPlaying?.artist === "Local Upload" && !currentProjectId && (
-          <p role="status">Quick analysis complete. Not saved to your library.</p>
+          <p role="status">{result.analysis_status && Object.values(result.analysis_status).every(value => value === "skipped")
+            ? "Original ready. Analysis skipped. Not saved to your library."
+            : "Quick analysis complete. Not saved to your library."}</p>
         )}
+        {result?.analysis_status && (
+          <p role="status">BPM {result.analysis_status.bpm} · Key {result.analysis_status.key} · Chords {result.analysis_status.chords}</p>
+        )}
+        {structureError && <p role="alert">{structureError}</p>}
         {result?.original_path && nowPlaying && (
           <div className="flex gap-2">
             <button type="button" className="btn-primary" disabled={isLyricsLoading}
-              onClick={() => fetchLyricsAsync(result.original_path!, currentProjectId)}>
+              onClick={() => fetchLyricsAsync(result.original_path!)}>
               Transcribe lyrics
             </button>
             <button type="button" className="btn-primary" disabled={isStructureLoading || !durationReady}
@@ -3368,7 +3261,7 @@ export default function App() {
                     ? lyricsError 
                     : isLyricsLoading 
                         ? "Transcribing lyrics with Whisper..." 
-                        : "No lyrics data"}
+                        : WORKSPACE_PREVIEW ? "Lyrics unavailable in Preview" : "Lyrics not requested"}
                 </div>
               )}
             </div>

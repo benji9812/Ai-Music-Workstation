@@ -90,22 +90,6 @@ export const buildSavedProjectState = (project: SongProject) => ({
     : null,
 });
 
-export const buildStructureRequest = (
-  project: SongProject,
-  duration: number | undefined | null,
-) => {
-  if (project.sections.length > 0 || !isValidDuration(duration)) {
-    return null;
-  }
-  return {
-    artist: project.artist,
-    title: project.title,
-    duration,
-    projectId: project.id,
-    filePath: project.originalPath || null,
-  };
-};
-
 export const loadAudioMetadata = (
   audio: HTMLAudioElement,
   sourceUrl: string,

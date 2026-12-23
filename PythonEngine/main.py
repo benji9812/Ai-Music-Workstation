@@ -7,7 +7,6 @@ import sys
 import tempfile
 import threading
 import time
-import traceback
 import uuid
 import warnings
 from concurrent.futures import ThreadPoolExecutor
@@ -39,6 +38,7 @@ from dotenv import load_dotenv
 from fastapi import (
     FastAPI,
     File,
+    Form,
     HTTPException,
     Request,
     UploadFile,
@@ -106,11 +106,6 @@ origins = [
 async def lifespan(app: FastAPI):  # pyright: ignore[reportUnusedParameter]
     ensure_runtime_dirs()
     print("🚀 AI Music Engine starting up...", flush=True)
-    print(f"📁 BASE_DIR: {BASE_DIR}", flush=True)
-    print(f"📁 UPLOAD_DIR: {UPLOAD_DIR}", flush=True)
-    print(f"📁 OUT_DIR: {OUT_DIR}", flush=True)
-    print(f"🔑 GOOGLE_API_KEY present: {bool(os.getenv('GOOGLE_API_KEY'))}", flush=True)
-    print(f"🔑 GROQ_API_KEY present: {bool(os.getenv('GROQ_API_KEY'))}", flush=True)
     yield
     print("🛑 AI Music Engine shutting down...", flush=True)
 
@@ -145,8 +140,8 @@ app.add_middleware(
 @app.get("/audio/{filename}")
 async def get_audio_upload(filename: str):
     """Serve original audio files from UPLOAD_DIR with range support."""
-    file_path = os.path.join(UPLOAD_DIR, filename)
-    if not os.path.exists(file_path):
+    file_path = resolve_uploaded_audio_path(filename)
+    if not file_path:
         raise HTTPException(status_code=404, detail="File not found")
 
     return FileResponse(
@@ -417,9 +412,8 @@ def detect_time_signature(y, sr, bpm):
         if best == score_6 and score_6 > score_4 * (1 + margin):
             return 6
         return 4
-    except Exception as e:
-        log_step(f"⚠️ detect_time_signature fallback to 4/4: {e}")
-        return 4
+    except Exception:
+        return None
 
 
 def compute_librosa_chroma(y, sr):
@@ -626,7 +620,11 @@ def run_demucs(
     want_stems = list(dict.fromkeys(requested))
     if not want_stems or not set(want_stems).issubset(DEMUCS_ALL_STEMS):
         raise ValueError("Unsupported stem selection.")
-    model = DEMUCS_CORE_MODEL if set(want_stems).issubset(DEMUCS_CORE_STEMS) else DEMUCS_MODEL
+    model = (
+        DEMUCS_CORE_MODEL
+        if set(want_stems).issubset(DEMUCS_CORE_STEMS)
+        else DEMUCS_MODEL
+    )
     cli_options = demucs_local_cli_options()
 
     if job_id:
@@ -694,8 +692,26 @@ def run_demucs(
         DEMUCS_LOCK.release()
 
 
+async def save_limited_upload(file: UploadFile, path: str, limit: int):
+    written = 0
+    with open(path, "xb") as target:
+        while chunk := await file.read(256 * 1024):
+            written += len(chunk)
+            if written > limit:
+                raise HTTPException(status_code=413, detail="Audio exceeds upload limit.")
+            target.write(chunk)
+    if not written:
+        raise HTTPException(status_code=400, detail="Empty audio file.")
+
+
 @app.post("/analyze-quick")
-async def analyze_quick(request: Request, file: UploadFile = File(...)):
+async def analyze_quick(
+    request: Request,
+    file: UploadFile = File(...),
+    tempo: bool = Form(True),
+    tonality: bool = Form(True),
+    harmony: bool = Form(True),
+):
     started = time.perf_counter()
     file_path = None
     outcome = "error"
@@ -717,19 +733,15 @@ async def analyze_quick(request: Request, file: UploadFile = File(...)):
         except ValueError:
             max_upload_mib = 6
         max_upload_bytes = max_upload_mib * 1024 * 1024
-        contents = await file.read(max_upload_bytes + 1)
-        if len(contents) > max_upload_bytes:
-            raise HTTPException(
-                status_code=413, detail=f"File too large (max {max_upload_mib} MiB)."
+        await save_limited_upload(file, file_path, max_upload_bytes)
+        audio_duration = float(librosa.get_duration(path=file_path))
+        if not np.isfinite(audio_duration) or not 0 < audio_duration <= 7200:
+            raise HTTPException(status_code=422, detail="Invalid audio duration.")
+        if tempo or tonality or harmony:
+            y_audio, sr = librosa.load(
+                file_path, sr=AUDIO_LOAD_SR, mono=AUDIO_LOAD_MONO,
+                duration=AUDIO_ANALYZE_DURATION,
             )
-        with open(file_path, "wb") as target:
-            target.write(contents)
-        y_audio, sr = librosa.load(
-            file_path,
-            sr=AUDIO_LOAD_SR,
-            mono=AUDIO_LOAD_MONO,
-            duration=AUDIO_ANALYZE_DURATION,
-        )
 
         @lru_cache(maxsize=1)
         def shared_chroma():
@@ -738,11 +750,16 @@ async def analyze_quick(request: Request, file: UploadFile = File(...)):
             full_audio, full_sr = librosa.load(file_path, sr=22050, mono=True)
             return compute_librosa_chroma(full_audio, full_sr)
 
-        bpm = detect_bpm_robust(y_audio, sr)
-        time_signature = detect_time_signature(y_audio, sr, bpm)
-        key = detect_key(file_path, shared_chroma)
-        chords = get_chords(file_path, shared_chroma)
-        audio_duration = float(librosa.get_duration(path=file_path))
+        bpm = detect_bpm_robust(y_audio, sr) if tempo else None
+        time_signature = detect_time_signature(y_audio, sr, bpm) if tempo else None
+        key = detect_key(file_path, shared_chroma) if tonality else None
+        chords = get_chords(file_path, shared_chroma) if harmony else []
+
+        def state(enabled, value):
+            if not enabled:
+                return "skipped"
+            return "estimated" if value else "unavailable"
+
         outcome = "success"
         return {
             "status": "success",
@@ -754,6 +771,11 @@ async def analyze_quick(request: Request, file: UploadFile = File(...)):
             "stems_path": "",
             "original_path": os.path.basename(file_path),
             "duration_seconds": audio_duration,
+            "analysis_status": {
+                "bpm": state(tempo, bpm),
+                "key": state(tonality, key),
+                "chords": state(harmony, chords),
+            },
             "analysis_time_seconds": round(time.perf_counter() - started, 3),
             "analysis_window_seconds": AUDIO_ANALYZE_DURATION,
         }
@@ -790,13 +812,9 @@ async def analyze(
         ensure_runtime_dirs()
         if not file.filename:
             raise HTTPException(status_code=400, detail="No file was sent.")
-        log_step(f"📥 /analyze request received (title={title}, artist={artist})")
-        safe_filename = sanitize_filename(file.filename)
-        file_path = os.path.join(UPLOAD_DIR, safe_filename)
-        contents = await file.read()
-        with open(file_path, "wb") as f:
-            f.write(contents)
-        log_step(f"💾 File saved: {file_path} ({elapsed(total_start)}s)")
+        suffix = Path(sanitize_filename(file.filename)).suffix
+        file_path = os.path.join(UPLOAD_DIR, f"upload_{uuid.uuid4().hex}{suffix}")
+        await save_limited_upload(file, file_path, 20 * 1024 * 1024)
 
         load_start = now()
         y_audio, sr = librosa.load(
@@ -832,15 +850,15 @@ async def analyze(
 
         lyrics = []
         # 1. Whisper transcription
-        if vocals_path:
+        if vocals_path and provider_enabled("GROQ"):
             try:
                 clean_vocals = prepare_vocals_for_whisper(vocals_path)
                 lyrics = transcribe_with_groq(clean_vocals)
                 if clean_vocals != vocals_path:
                     cleanup_file(clean_vocals)
                 log_step(f"🗣️ Lyrics (Whisper): {len(lyrics)} segments")
-            except Exception as e:
-                log_step(f"⚠️ Lyrics transcription failed: {e}")
+            except Exception:
+                log_step("Lyrics transcription unavailable.")
 
         # 2. Quality fixes
         lyrics = post_process_lyrics(lyrics, audio_duration)
@@ -876,12 +894,13 @@ async def analyze(
         log_step(f"✅ /analyze finished in {elapsed(total_start)}s")
         return result
     except HTTPException:
+        if file_path:
+            cleanup_file(file_path)
         raise
-    except Exception as e:
-        print("\n============== Traceback ==============")
-        print(traceback.format_exc())
-        print("============== End Traceback ==============")
-        raise HTTPException(status_code=500, detail=f"Analyze failed: {str(e)}")
+    except Exception:
+        if file_path:
+            cleanup_file(file_path)
+        raise HTTPException(status_code=500, detail="Analysis failed.") from None
     finally:
         try:
             await file.close()
@@ -938,6 +957,21 @@ async def separate_stems(request_data: SeparateStemsRequest):
         raise HTTPException(status_code=500, detail="Stem separation failed.") from None
 
 
+def provider_enabled(provider: str) -> bool:
+    # A configured key alone never authorizes a remote audio transfer.
+    return (
+        os.getenv(f"AMW_ENABLE_{provider}") == "1"
+        and bool(os.getenv(f"{provider}_API_KEY"))
+    )
+
+
+def require_upload(reference: Optional[str]) -> str:
+    path = resolve_uploaded_audio_path(reference or "")
+    if not path:
+        raise HTTPException(status_code=404, detail="Uploaded audio not found.")
+    return path
+
+
 class StructureRequest(BaseModel):
     artist: str
     title: str
@@ -951,22 +985,15 @@ async def structure(request: StructureRequest):
     sections = []
     used_method = "none"
 
-    actual_path = None
-    if request.file_path:
-        actual_path = request.file_path
-        if not os.path.exists(actual_path):
-            # Try in UPLOAD_DIR
-            potential_path = os.path.join(
-                UPLOAD_DIR, os.path.basename(request.file_path)
-            )
-            if os.path.exists(potential_path):
-                actual_path = potential_path
+    actual_path = require_upload(request.file_path)
+    if not np.isfinite(request.duration) or request.duration <= 0:
+        raise HTTPException(status_code=422, detail="Invalid duration.")
 
     # 1. Try allin1 (Local ML)
     if ALLIN1_AVAILABLE and actual_path:
         if os.path.exists(actual_path) and os.path.isfile(actual_path):
             try:
-                log_step(f"🧠 Running allin1 analysis on: {actual_path}")
+                log_step("Running local structure analysis.")
                 # allin1.analyze returns a result object
                 result = allin1.analyze(actual_path)  # pyright: ignore[reportOptionalMemberAccess]
 
@@ -978,19 +1005,12 @@ async def structure(request: StructureRequest):
                     "chorus": "Chorus",
                     "bridge": "Bridge",
                     "outro": "Outro",
-                    "solo": "Bridge",  # Map solo to bridge for simplicity
-                    "silence": "Intro",  # Map silence to intro if at start, or just keep as is?
+                    "solo": "Solo",
+                    "silence": "Silence",
                 }
 
                 for segment in result.segments:
-                    label = segment.label.lower()
-                    # Find best match in our labels
-                    mapped_label = "Verse"  # Default
-                    for k, v in label_map.items():
-                        if k in label:
-                            mapped_label = v
-                            break
-
+                    mapped_label = label_map.get(segment.label.lower(), "Unknown")
                     sections.append(
                         {
                             "label": mapped_label,
@@ -1008,13 +1028,12 @@ async def structure(request: StructureRequest):
                         "method": used_method,
                     }
 
-            except Exception as e:
-                log_step(f"⚠️ allin1 analysis failed: {e}. Falling back to Gemini.")
+            except Exception:
+                log_step("Local structure analysis unavailable.")
 
-    # 2. Try Gemini (Fallback)
+    if not provider_enabled("GOOGLE"):
+        raise HTTPException(status_code=503, detail="Structure analysis unavailable.")
     max_retries = 2
-    last_error = None
-
     for attempt in range(max_retries + 1):
         try:
             gemini = get_gemini_client()
@@ -1029,24 +1048,18 @@ async def structure(request: StructureRequest):
                 "Only return valid JSON, no extra text."
             )
 
-            contents = [prompt]
-            gemini_file = None
-            if actual_path and os.path.exists(actual_path):
-                log_step("⬆️ Uploading audio to Gemini for structure analysis...")
-                gemini_file = gemini.files.upload(file=actual_path)
-                contents = [gemini_file, prompt]
-
-            response = gemini.models.generate_content(
-                model="gemini-1.5-flash",
-                contents=contents,
-                config={"max_output_tokens": 8192},
-            )
-
-            if gemini_file:
+            gemini_file = gemini.files.upload(file=actual_path)
+            try:
+                response = gemini.models.generate_content(
+                    model="gemini-1.5-flash",
+                    contents=[gemini_file, prompt],
+                    config={"max_output_tokens": 8192},
+                )
+            finally:
                 try:
                     gemini.files.delete(name=gemini_file.name)
-                except Exception as e:
-                    log_step(f"⚠️ Failed to delete Gemini file: {e}")
+                except Exception:
+                    log_step("Remote file cleanup could not be confirmed.")
 
             raw = (response.text or "").strip()
             if not raw:
@@ -1057,70 +1070,25 @@ async def structure(request: StructureRequest):
                 raw = re.sub(r"\n?```$", "", raw)
             raw = raw.strip()
 
-            if not raw.endswith("]"):
-                last_brace = raw.rfind("}")
-                if last_brace != -1:
-                    raw = raw[: last_brace + 1] + "]"
-                else:
-                    raw += "]"
-
-            try:
-                sections = json.loads(raw)
-            except json.JSONDecodeError as je:
-                log_step(f"❌ JSON Parse Error on attempt {attempt + 1}: {je}")
-                last_error = je
-                continue
-
-            if isinstance(sections, list) and len(sections) > 0:
-                sections.sort(key=lambda x: x.get("start", 0))
-                if sections[0].get("start", 0) > 0:
-                    sections[0]["start"] = 0.0
-                for i in range(len(sections) - 1):
-                    current_end = float(sections[i].get("end", 0))
-                    next_start = float(sections[i + 1].get("start", 0))
-                    if current_end < next_start:
-                        sections[i]["end"] = next_start
-                    elif current_end > next_start:
-                        sections[i + 1]["start"] = current_end
-                sections[-1]["end"] = float(request.duration)
-
-                used_method = "gemini_fallback"
-                log_step("✅ Structure analysis completed via Gemini fallback")
-                return {
-                    "status": "success",
-                    "sections": sections,
-                    "method": used_method,
-                }
-            else:
-                raise ValueError("AI returned an empty or invalid list of sections")
-        except Exception as e:
-            err_str = str(e)
-            is_503 = (
-                "503" in err_str
-                or "Unavailable" in err_str
-                or "overloaded" in err_str.lower()
-            )
-            if is_503 and attempt < max_retries:
-                wait_time = [2, 4][attempt]
-                log_step(
-                    f"⚠️ Gemini 503 (attempt {attempt + 1}). Retrying in {wait_time}s..."
-                )
-                time.sleep(wait_time)
-                continue
-            log_step(f"⚠️ Attempt {attempt + 1} failed: {e}")
-            last_error = e
+            sections = json.loads(raw)
+            if not isinstance(sections, list) or not sections or len(sections) > 500:
+                raise ValueError("Invalid sections")
+            previous = 0.0
+            cleaned = []
+            for item in sections:
+                label = item["label"]
+                start, end = float(item["start"]), float(item["end"])
+                if label not in ("Intro", "Verse", "Chorus", "Bridge", "Outro") or not (
+                    previous <= start < end <= request.duration
+                ):
+                    raise ValueError("Invalid section")
+                cleaned.append({"label": label, "start": start, "end": end})
+                previous = end
+            return {"status": "success", "sections": cleaned, "method": "gemini_fallback"}
+        except Exception:
             if attempt < max_retries:
-                time.sleep(1)
-
-    # 3. Final Fallback
-    log_step(f"❌ All structure analysis attempts failed: {last_error}")
-    return {
-        "status": "success",
-        "sections": [
-            {"label": "Full Song", "start": 0.0, "end": float(request.duration)}
-        ],
-        "method": "final_fallback",
-    }
+                await asyncio.sleep(2 ** attempt)
+    raise HTTPException(status_code=503, detail="Structure analysis unavailable.")
 
 
 @app.post("/import-url")
@@ -1137,6 +1105,9 @@ class StartLyricsJobRequest(BaseModel):
 
 @app.post("/start-lyrics-job")
 async def start_lyrics_job(request: StartLyricsJobRequest):
+    file_path = require_upload(request.file_path)
+    if not provider_enabled("GROQ"):
+        raise HTTPException(status_code=503, detail="Lyrics transcription unavailable.")
     job_id = uuid.uuid4().hex[:12]
     jobs[job_id] = {
         "job_type": "lyrics",
@@ -1151,14 +1122,6 @@ async def start_lyrics_job(request: StartLyricsJobRequest):
         total_start = now()
         try:
             ensure_runtime_dirs()
-            file_path = request.file_path
-            if not file_path or not os.path.exists(file_path):
-                alt_path = os.path.join(UPLOAD_DIR, os.path.basename(file_path or ""))
-                if os.path.exists(alt_path):
-                    file_path = alt_path
-                else:
-                    raise FileNotFoundError(f"Audio file not found: {file_path}")
-
             job_update(job_id, "🗣️ Transcribing lyrics with Whisper...", progress=10)
             lyrics = transcribe_with_groq(file_path)
             audio_duration = float(librosa.get_duration(path=file_path))
@@ -1171,11 +1134,8 @@ async def start_lyrics_job(request: StartLyricsJobRequest):
 
             log_step(f"✅ Lyrics job {job_id} complete in {elapsed(total_start)}s")
 
-        except Exception as e:
-            log_step(f"❌ Lyrics job {job_id} failed: {e}")
-            jobs[job_id]["status"] = "error"
-            jobs[job_id]["error"] = str(e)
-            jobs[job_id]["stage"] = f"❌ Failed: {str(e)[:100]}"
+        except Exception:
+            jobs[job_id].update(status="error", error="Analysis unavailable.", stage="Failed")
 
     t = threading.Thread(target=run_lyrics_job, daemon=True)
     t.start()
@@ -1184,6 +1144,9 @@ async def start_lyrics_job(request: StartLyricsJobRequest):
 
 @app.post("/start-structure-job")
 async def start_structure_job(request: StructureRequest):
+    require_upload(request.file_path)
+    if not ALLIN1_AVAILABLE and not provider_enabled("GOOGLE"):
+        raise HTTPException(status_code=503, detail="Structure analysis unavailable.")
     job_id = uuid.uuid4().hex[:12]
     jobs[job_id] = {
         "job_type": "structure",
@@ -1199,14 +1162,7 @@ async def start_structure_job(request: StructureRequest):
         try:
             job_update(job_id, "🧠 Analyzing song structure...", progress=10)
 
-            # Call the async structure function from a new event loop
-            import asyncio
-
-            loop = asyncio.new_event_loop()
-            asyncio.set_event_loop(loop)
-            res = loop.run_until_complete(structure(request))
-            loop.close()
-
+            res = asyncio.run(structure(request))
             jobs[job_id]["result"] = res
             jobs[job_id]["status"] = "done"
             jobs[job_id]["stage"] = "✅ Structure analysis complete!"
@@ -1214,11 +1170,8 @@ async def start_structure_job(request: StructureRequest):
 
             log_step(f"✅ Structure job {job_id} complete in {elapsed(total_start)}s")
 
-        except Exception as e:
-            log_step(f"❌ Structure job {job_id} failed: {e}")
-            jobs[job_id]["status"] = "error"
-            jobs[job_id]["error"] = str(e)
-            jobs[job_id]["stage"] = f"❌ Failed: {str(e)[:100]}"
+        except Exception:
+            jobs[job_id].update(status="error", error="Analysis unavailable.", stage="Failed")
 
     t = threading.Thread(target=run_structure_job, daemon=True)
     t.start()
@@ -1266,20 +1219,20 @@ async def rescan_stems():
 @app.get("/analysis-data/{model}/{folder_name}")
 async def get_analysis_data(model: str, folder_name: str):
     """Retrieve the analysis.json file for a given separated stem folder."""
-    stems_folder = os.path.join(OUT_DIR, model, folder_name)
-    json_path = os.path.join(stems_folder, "analysis.json")
-    if not os.path.isfile(json_path):
+    if model not in (DEMUCS_MODEL, DEMUCS_CORE_MODEL) or not re.fullmatch(
+        r"[a-zA-Z0-9_-][a-zA-Z0-9_.-]*", folder_name
+    ):
+        raise HTTPException(status_code=404, detail="Analysis data not found.")
+    root = Path(OUT_DIR).resolve()
+    path = root / model / folder_name / "analysis.json"
+    if path.resolve() != path or not path.is_file():
         raise HTTPException(status_code=404, detail="Analysis data not found.")
     try:
-        with open(json_path, "r") as f:
-            data = json.load(f)
-        return data
-    except Exception as e:
-        raise HTTPException(
-            status_code=500, detail=f"Failed to read analysis data: {e}"
-        )
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        raise HTTPException(status_code=500, detail="Invalid analysis data.") from None
 
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 10000))
-    uvicorn.run("main:app", host="0.0.0.0", port=port)
+    uvicorn.run("main:app", host="127.0.0.1", port=port)

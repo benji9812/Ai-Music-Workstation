@@ -21,23 +21,25 @@ public class PythonEngineClient
     {
         if (!await _manager.EnsureRunningAsync())
             return "{\"status\":\"error\",\"message\":\"Python engine not reachable\"}";
-        using var content = await BuildMultipartAsync(file);
+        using var content = BuildMultipart(file);
         var response = await _client.PostAsync("analyze", content);
         return await response.Content.ReadAsStringAsync();
     }
 
     public async Task<string> AnalyzeQuickAsync(
-        IFormFile file, Guid correlationId, CancellationToken cancellationToken = default)
+        IFormFile file, Guid correlationId, CancellationToken cancellationToken = default,
+        bool tempo = true, bool tonality = true, bool harmony = true)
     {
         cancellationToken.ThrowIfCancellationRequested();
         if (!await _manager.EnsureRunningAsync())
             return "{\"status\":\"error\",\"message\":\"Python engine not reachable\"}";
         cancellationToken.ThrowIfCancellationRequested();
 
-        using var request = new HttpRequestMessage(HttpMethod.Post, "analyze-quick")
-        {
-            Content = await BuildMultipartAsync(file, cancellationToken)
-        };
+        var content = BuildMultipart(file);
+        using var request = new HttpRequestMessage(HttpMethod.Post, "analyze-quick") { Content = content };
+        content.Add(new StringContent(tempo ? "true" : "false"), "tempo");
+        content.Add(new StringContent(tonality ? "true" : "false"), "tonality");
+        content.Add(new StringContent(harmony ? "true" : "false"), "harmony");
         request.Headers.Add(CorrelationHeader, correlationId.ToString("N"));
         using var response = await _client.SendAsync(request, cancellationToken);
         return await response.Content.ReadAsStringAsync(cancellationToken);
@@ -47,7 +49,7 @@ public class PythonEngineClient
     {
         if (!await _manager.EnsureRunningAsync())
             return "{\"status\":\"error\",\"message\":\"Python engine not reachable\"}";
-        using var content = await BuildMultipartAsync(file);
+        using var content = BuildMultipart(file);
         var response = await _client.PostAsync("analyze-only", content);
         return await response.Content.ReadAsStringAsync();
     }
@@ -129,14 +131,14 @@ public class PythonEngineClient
     }
 
 
-    private static async Task<MultipartFormDataContent> BuildMultipartAsync(
-        IFormFile file, CancellationToken cancellationToken = default)
+    private static MultipartFormDataContent BuildMultipart(IFormFile file)
     {
-        await using var stream = file.OpenReadStream();
-        using var ms = new MemoryStream();
-        await stream.CopyToAsync(ms, cancellationToken);
+        // Disposing the multipart request also closes this stream.
         var content = new MultipartFormDataContent();
-        content.Add(new ByteArrayContent(ms.ToArray()), "file", file.FileName);
+        var suffix = Path.GetExtension(file.FileName);
+        if (suffix.Length is < 2 or > 8 || !suffix.Skip(1).All(char.IsAsciiLetterOrDigit))
+            suffix = ".bin";
+        content.Add(new StreamContent(file.OpenReadStream()), "file", "input" + suffix.ToLowerInvariant());
         return content;
     }
 }

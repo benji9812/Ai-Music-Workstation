@@ -346,6 +346,41 @@ public class ImportControllerTests
         repository.VerifyNoOtherCalls();
     }
 
+    [Theory]
+    [InlineData("../health")]
+    [InlineData("job?other")]
+    [InlineData("unsafe%2fpath")]
+    public async Task JobStatus_RejectsInvalidIdentifiersBeforeProxying(string value)
+    {
+        var controller = CreateController(new Mock<ILibraryRepository>(), "{}");
+        Assert.IsType<BadRequestObjectResult>(await controller.GetImportStatus(value));
+    }
+
+    [Fact]
+    public async Task QuickAnalysis_ForwardsExplicitChoicesAndStreamsAnAnonymousFile()
+    {
+        var handler = new StubHttpMessageHandler(request =>
+        {
+            if (request.RequestUri!.AbsolutePath == "/health")
+                return new HttpResponseMessage(HttpStatusCode.OK);
+            var form = Assert.IsType<MultipartFormDataContent>(request.Content);
+            var fields = form.ToDictionary(item => item.Headers.ContentDisposition!.Name!.Trim('"'));
+            Assert.IsType<StreamContent>(fields["file"]);
+            Assert.Equal("input.wav", fields["file"].Headers.ContentDisposition!.FileName!.Trim('"'));
+            Assert.Equal("false", fields["tempo"].ReadAsStringAsync().GetAwaiter().GetResult());
+            Assert.Equal("true", fields["tonality"].ReadAsStringAsync().GetAwaiter().GetResult());
+            Assert.Equal("false", fields["harmony"].ReadAsStringAsync().GetAwaiter().GetResult());
+            return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("{}") };
+        });
+        var config = new PythonEngineConfig { BaseUrl = "http://python.test/" };
+        var client = new HttpClient(handler) { BaseAddress = new Uri(config.BaseUrl) };
+        var manager = new PythonEngineManager(client, config, NullLogger<PythonEngineManager>.Instance);
+        using var audio = new MemoryStream([0, 1, 2]);
+        var file = new FormFile(audio, 0, audio.Length, "file", "private.WAV");
+        await new PythonEngineClient(client, manager).AnalyzeQuickAsync(
+            file, Guid.NewGuid(), tempo: false, tonality: true, harmony: false);
+    }
+
     private sealed class RecordingLogger : ILogger<ImportController>
     {
         public List<Dictionary<string, object?>> Entries { get; } = [];

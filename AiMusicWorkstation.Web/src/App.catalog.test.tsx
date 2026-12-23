@@ -59,7 +59,7 @@ describe("strict Vercel Preview entry point", () => {
       .mockResolvedValueOnce(Response.json({pending:false}))
       .mockResolvedValueOnce(Response.json({...result,stems:{vocals:voice},selected:["vocals"]}));
     vi.stubGlobal("fetch",fetch);
-    render(<App />);
+    const view = render(<App />);
     fireEvent.click(screen.getByRole("button",{name:"Use approved Audius sample"}));
     expect((screen.getByLabelText("Paste music link") as HTMLInputElement).value).toBe(CATALOG_SAMPLE_URL);
     await act(async()=>fireEvent.click(screen.getByRole("button",{name:"Verify and import original"})));
@@ -84,5 +84,15 @@ describe("strict Vercel Preview entry point", () => {
     expect(JSON.parse(fetch.mock.calls[8][1].body)).toEqual({jobId,stems:["vocals"]});
     expect(await screen.findByRole("button",{name:"Load private stems"})).toBeTruthy();
     expect(fetch).toHaveBeenCalledTimes(10);
+
+    const previous = auth.session.user.id;
+    try {
+      auth.session.user.id = "second-test-user";
+      view.rerender(<App />);
+      expect(screen.queryByText("NOW PLAYING")).toBeNull();
+      expect(screen.queryByRole("button",{name:"Load private stems"})).toBeNull();
+    } finally {
+      auth.session.user.id = previous;
+    }
   });
 });

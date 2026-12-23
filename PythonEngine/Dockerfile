@@ -14,13 +14,11 @@ RUN pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu 
 
 COPY main.py advanced_analysis.py ./
 
-ENV AMW_RUNTIME_ROOT=/var/lib/aimw
+ENV AMW_RUNTIME_ROOT=/var/lib/aimw AMW_LOCAL_ENGINE_ONLY=1 PYTHON_DOTENV_DISABLED=1
 RUN groupadd --system aimw \
     && useradd --system --gid aimw --home-dir /home/aimw --create-home aimw \
     && mkdir -p /var/lib/aimw \
     && chown aimw:aimw /var/lib/aimw
 USER aimw
 
-EXPOSE 10000
-
-CMD sh -c "uvicorn main:app --host 0.0.0.0 --port ${PORT:-10000}"
+CMD sh -c "uvicorn main:app --host 127.0.0.1 --port ${PORT:-10000}"

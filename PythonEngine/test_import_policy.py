@@ -1,4 +1,6 @@
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 from fastapi.testclient import TestClient
@@ -27,3 +29,28 @@ class ImportPolicyTests(unittest.TestCase):
             self.assertEqual(main.jobs, {})
             process.assert_not_called()
             demucs.assert_not_called()
+
+    def test_unsafe_references_and_disabled_providers_never_enqueue(self):
+        with (
+            tempfile.TemporaryDirectory() as folder,
+            patch.object(main, "jobs", {}),
+            patch.object(main, "UPLOAD_DIR", folder),
+            patch.object(main, "ALLIN1_AVAILABLE", False),
+            patch.dict(main.os.environ, {"AMW_ENABLE_GOOGLE": "0", "AMW_ENABLE_GROQ": "0"}),
+            patch.object(main, "get_gemini_client") as gemini,
+            patch.object(main, "get_groq_client") as groq,
+            TestClient(main.app) as client,
+        ):
+            track = Path(folder, "sample.wav")
+            track.touch()
+            for route in ("/structure", "/start-structure-job", "/start-lyrics-job"):
+                for ref, status in [(str(track), 404), ("../sample.wav", 404), (track.name, 503)]:
+                    payload = {"file_path": ref, "title": "test", "artist": "test", "duration": 30}
+                    response = client.post(route, json=payload)
+                    self.assertEqual(response.status_code, status)
+                    self.assertNotIn("sections", response.json())
+            self.assertEqual(main.jobs, {})
+            gemini.assert_not_called()
+            groq.assert_not_called()
+            self.assertEqual(client.get("/audio/..%5Csample.wav").status_code, 404)
+            self.assertEqual(client.get("/analysis-data/htdemucs/..%5Cprivate").status_code, 404)

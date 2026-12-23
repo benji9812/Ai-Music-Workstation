@@ -70,3 +70,35 @@ class QuickAnalysisTests(unittest.TestCase):
         with patch.object(main.librosa.beat, "beat_track", return_value=(0.0, [])):
             self.assertIsNone(main.detect_bpm_robust(samples, 16000))
         self.assertIsNone(main.detect_time_signature(samples, 16000, None))
+
+    def test_selective_analysis_never_calls_unrequested_models(self):
+        audio = io.BytesIO()
+        sf.write(audio, np.zeros(48000), 16000, format="WAV")
+        with (
+            tempfile.TemporaryDirectory() as local,
+            patch.object(main, "UPLOAD_DIR", local),
+            patch.object(main, "detect_bpm_robust", return_value=None) as bpm,
+            patch.object(main, "detect_key") as key,
+            patch.object(main, "get_chords") as chords,
+            patch.object(main, "run_demucs") as demucs,
+            TestClient(main.app) as client,
+        ):
+            for tempo in (False, True):
+                response = client.post(
+                    "/analyze-quick",
+                    data={"tempo": str(tempo), "tonality": "false", "harmony": "false"},
+                    files={"file": ("demo.wav", audio.getvalue(), "audio/wav")},
+                )
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.json()["analysis_status"], {
+                    "bpm": "unavailable" if tempo else "skipped",
+                    "key": "skipped", "chords": "skipped",
+                })
+            bpm.assert_called_once()
+            key.assert_not_called()
+            chords.assert_not_called()
+            demucs.assert_not_called()
+
+    def test_failed_time_signature_is_unknown(self):
+        with patch.object(main.librosa.onset, "onset_strength", side_effect=ValueError):
+            self.assertIsNone(main.detect_time_signature(np.zeros(50), 22050, 100))

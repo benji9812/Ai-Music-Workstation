@@ -89,15 +89,23 @@ describe("local file quick analysis", () => {
     vi.stubGlobal("XMLHttpRequest", Upload);
     const { container } = render(<App />);
     await screen.findByText("Library is empty");
+    fireEvent.click(screen.getByRole("checkbox", { name: "Chords" }));
     const file = new File(["synthetic bytes"], "Fixture.wav", { type: "audio/wav" });
     fireEvent.change(container.querySelector("input[type=file]")!, { target: { files: [file] } });
     expect(mediaSource).toHaveBeenCalledWith(mockBlobUrl);
     await waitFor(() => expect(Upload.last?.send).toHaveBeenCalledTimes(1));
+    const sent = Upload.last.send.mock.calls[0][0] as FormData;
+    expect([sent.get("tempo"), sent.get("tonality"), sent.get("harmony")]).toEqual(["true", "true", "false"]);
     expect(Upload.last.open).toHaveBeenCalledWith("POST", expect.stringContaining("/api/import/analyze-quick"), true);
 
     act(() => { Upload.last.onload?.(); Upload.last.onloadend?.(); });
     expect(screen.getByText("Quick analysis complete. Not saved to your library.")).toBeTruthy();
     expect(screen.getByRole("button", { name: "Transcribe lyrics" })).toBeTruthy();
     expect(fetch).toHaveBeenCalledTimes(2); // projects and groups only
+    fetch.mockResolvedValueOnce(Response.json({status:"error"}));
+    fireEvent.click(screen.getByRole("button", { name: "Transcribe lyrics" }));
+    expect(await screen.findByText(/Lyrics unavailable/)).toBeTruthy();
+    expect(fetch).toHaveBeenCalledTimes(3);
+    expect(screen.getByRole("button", { name: "Transcribe lyrics" }).hasAttribute("disabled")).toBe(false);
   });
 });

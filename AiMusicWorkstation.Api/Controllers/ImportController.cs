@@ -57,6 +57,10 @@ public class ImportController : ControllerBase
     [HttpGet("status/{jobId}")]
     public async Task<IActionResult> GetImportStatus(string jobId)
     {
+        if (string.IsNullOrEmpty(jobId) || jobId.Length > 64 ||
+            !jobId.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_'))
+            return BadRequest(new { status = "error", message = "Invalid job identifier." });
+
         var userId = GetUserId();
         try
         {
@@ -219,10 +223,9 @@ public class ImportController : ControllerBase
             var resultJson = await _pythonClient.StartLyricsJobAsync(request.FilePath);
             return Content(resultJson, "application/json");
         }
-        catch (Exception ex)
+        catch (Exception)
         {
-            _logger.LogError(ex, "Failed to start async lyrics job for {FilePath}", request.FilePath);
-            return StatusCode(500, new { status = "error", message = ex.Message });
+            return StatusCode(502, new { status = "error", message = "Lyrics service unavailable." });
         }
     }
 
@@ -250,10 +253,16 @@ public class ImportController : ControllerBase
     }
 
     [HttpPost("analyze-quick")]
-    public async Task<IActionResult> AnalyzeQuick(IFormFile file)
+    [RequestSizeLimit(21 * 1024 * 1024)]
+    public async Task<IActionResult> AnalyzeQuick(
+        IFormFile file, [FromForm] bool tempo = true,
+        [FromForm] bool tonality = true, [FromForm] bool harmony = true)
     {
         if (file == null || file.Length == 0)
             return BadRequest(new { status = "error", message = "No file uploaded." });
+
+        if (file.Length > 20 * 1024 * 1024)
+            return StatusCode(413, new { status = "error", message = "Audio exceeds upload limit." });
 
         // Generate our own ID; the client may supply an unrelated or untrusted header.
         var correlationId = Guid.NewGuid();
@@ -264,7 +273,7 @@ public class ImportController : ControllerBase
         try
         {
             var resultJson = await _pythonClient.AnalyzeQuickAsync(
-                file, correlationId, HttpContext.RequestAborted);
+                file, correlationId, HttpContext.RequestAborted, tempo, tonality, harmony);
             outcome = IsSuccessfulQuickAnalysis(resultJson) ? "success" : "engine_error";
             return Content(resultJson, "application/json");
         }
