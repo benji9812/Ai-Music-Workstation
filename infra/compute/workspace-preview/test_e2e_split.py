@@ -28,6 +28,8 @@ class PreviewDriverTests(unittest.TestCase):
         self.saved = set()
         self.new_jobs = 0
         self.leak = False
+        self.pending_original = False
+        self.early_observed = False
         self.env = {
             "AIMW_WORKSPACE_TEST_WEB": "https://ai-music-workstation-preview-probe-local-aimusicworkstation.vercel.app",
             "AIMW_WORKSPACE_PUBLISHABLE": "sb_publishable_fixture",
@@ -54,6 +56,10 @@ class PreviewDriverTests(unittest.TestCase):
         if path.endswith("/split-status"):
             if other:
                 return httpx.Response(404)
+            if self.pending_original and not self.early_observed:
+                self.early_observed = True
+                return httpx.Response(200, json={"status": "running", "analysis": None,
+                    "originalUrl": grant("original"), "selected": [], "stems": {}, "selectionStatus": None})
             return httpx.Response(200, json={"status": "succeeded", "analysis": {"durationSeconds": 36.5},
                 "originalUrl": grant("original"), "selected": self.selected,
                 "stems": {name: grant(name) for name in self.selected},
@@ -87,7 +93,10 @@ class PreviewDriverTests(unittest.TestCase):
             smoke.run(require_fresh)
 
     def test_fresh_then_repeated_fixture(self):
-        self.invoke(require_fresh=True)
+        self.pending_original = True
+        with patch.object(smoke.time, "sleep"):
+            self.invoke(require_fresh=True)
+        self.assertTrue(self.early_observed)
         self.assertEqual(self.new_jobs, 2)
         self.assertEqual(self.selected, ["vocals"])
         self.invoke()

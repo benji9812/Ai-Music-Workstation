@@ -4,7 +4,7 @@ This worker only accepts work from the isolated `workspace-preview` Edge endpoin
 
 ## Windows: start, stop, verify
 
-From the checkout, use `./scripts/Start-WorkspacePreviewWorker.ps1` in PowerShell 7. Start mutating Preview jobs only after securely provisioning `AIMW_PREVIEW_WORKER_TOKEN` to that PowerShell process. Do not type the secret into command history, put it on a command line, or persist it in a repo, PowerShell profile, scheduled task, or system environment.
+From the checkout, use `./scripts/Start-WorkspacePreviewWorker.ps1` in PowerShell 7. To select a separately verified environment, pass `-PythonPath <absolute-path-to-python.exe>`. Leave the existing development environment untouched. Start mutating Preview jobs only after securely provisioning `AIMW_PREVIEW_WORKER_TOKEN` to that PowerShell process. Do not type the secret into command history, put it on a command line, or persist it in a repo, PowerShell profile, scheduled task, or system environment.
 
 - `-DryRun`: start the private loopback engine, check its health and shut it down. No token, queue, Supabase or external inference is used.
 - No flags: start a windowless session for up to 12 hours. `-Hours 1` through `-Hours 24` sets a different limit. Use `-Foreground` to see status transitions. Logging does not include user data or signed URLs.

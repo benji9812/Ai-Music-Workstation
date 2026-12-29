@@ -6,12 +6,13 @@ param(
     [Parameter(ParameterSetName = 'Run')][switch]$Foreground,
     [Parameter(Mandatory, ParameterSetName = 'DryRun')][switch]$DryRun,
     [Parameter(Mandatory, ParameterSetName = 'Status')][switch]$Status,
-    [Parameter(Mandatory, ParameterSetName = 'Stop')][switch]$Stop
+    [Parameter(Mandatory, ParameterSetName = 'Stop')][switch]$Stop,
+    [string]$PythonPath
 )
 
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
-$python = Join-Path $root 'PythonEngine/venv/Scripts/python.exe'
+$python = if ($PythonPath) { (Resolve-Path -LiteralPath $PythonPath).Path } else { Join-Path $root 'PythonEngine/venv/Scripts/python.exe' }
 $worker = Join-Path $root 'infra/compute/workspace-preview/supervisor.py'
 if (-not (Test-Path -LiteralPath $python -PathType Leaf)) { throw 'Create the PythonEngine venv first.' }
 

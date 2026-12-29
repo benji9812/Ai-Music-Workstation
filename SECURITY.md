@@ -6,3 +6,12 @@
 - GitHub secret scanning and push protection complement local review; a resolved alert or no alert is not proof of revocation or a clean history. See [GitHub's sensitive-data guidance](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/removing-sensitive-data-from-a-repository).
 - Beta acceptance: a clean checkout passes CI; only the Vercel preview target is built; authorization is tested with two accounts; the original is playable without GPU separation; cached tracks do not queue another GPU job; unknown links fail closed.
 - Do not point the web frontend to a public legacy Python audio route. Preview access depends on both Vercel access and Supabase owner authorization. An equivalent boundary is required for production.
+
+## Python and Preview release evidence
+
+Use the [Python security review](infra/compute/PYTHON-RELEASE-SECURITY.md)
+and [protected Preview handoff](infra/compute/workspace-preview/RELEASE.md)
+for the current verified dependency set, model artifact policy and isolated
+deployment preflight. The package-level audit is mandatory for the reviewed
+worker environment and exact pins; a missing advisory response is a failure.
+Keep the legacy development venv separate from the released worker.

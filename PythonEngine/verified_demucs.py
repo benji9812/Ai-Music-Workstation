@@ -6,6 +6,7 @@ artifact before handing any bytes to PyTorch's deserializer.
 
 import hashlib
 import os
+import subprocess
 import sys
 import tempfile
 from dataclasses import dataclass
@@ -84,10 +85,44 @@ def get_model_from_args(args):
     return model
 
 
+def load_track(track, audio_channels, samplerate):
+    # Demucs normally decodes with FFmpeg and falls back to TorchAudio.
+    # Preserve the existing FFmpeg path and use the installed libsndfile
+    # fallback, including with TorchAudio releases that require TorchCodec.
+    from demucs.audio import AudioFile, convert_audio
+
+    try:
+        return AudioFile(track).read(streams=0, samplerate=samplerate, channels=audio_channels)
+    except (FileNotFoundError, subprocess.CalledProcessError):
+        import soundfile
+        import torch
+
+        samples, rate = soundfile.read(str(track), dtype="float32", always_2d=True)
+        return convert_audio(torch.from_numpy(samples.T.copy()), rate, samplerate, audio_channels)
+
+
+def save_pcm(waveform, path, samplerate, clip="rescale", bits_per_sample=16,
+             as_float=False, **_):
+    # The engine requests WAV staging only; its existing FFmpeg encoder
+    # produces the selected MP3s. Keep Demucs' original clip strategy.
+    import soundfile
+    from demucs.audio import prevent_clip
+
+    if Path(path).suffix.lower() != ".wav":
+        raise ValueError("Expected intermediate PCM WAV.")
+    subtype = "FLOAT" if as_float else {16: "PCM_16", 24: "PCM_24"}.get(bits_per_sample)
+    if subtype is None:
+        raise ValueError("Unsupported intermediate PCM format.")
+    pcm = prevent_clip(waveform, mode=clip).detach().cpu().transpose(0, 1).numpy()
+    soundfile.write(str(path), pcm, samplerate, subtype=subtype)
+
+
 def main():
     from demucs import separate
 
     separate.get_model_from_args = get_model_from_args
+    separate.load_track = load_track
+    separate.save_audio = save_pcm
     try:
         separate.main()
     except ModelVerificationError as exc:

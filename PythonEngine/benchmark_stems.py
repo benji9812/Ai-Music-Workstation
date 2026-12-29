@@ -14,7 +14,7 @@ def profile_child(report: Path, args: list[str]) -> None:
     """Instrument the pinned Demucs CLI only inside the synthetic benchmark."""
     started = time.perf_counter()
     import demucs.separate as cli
-    from verified_demucs import get_model_from_args
+    from verified_demucs import get_model_from_args, load_track, save_pcm
 
     timings = {"imports_s": time.perf_counter() - started}
 
@@ -28,9 +28,9 @@ def profile_child(report: Path, args: list[str]) -> None:
 
     with (
         patch.object(cli, "get_model_from_args", measure("model_load_s", get_model_from_args)),
-        patch.object(cli, "load_track", measure("decode_s", cli.load_track)),
+        patch.object(cli, "load_track", measure("decode_s", load_track)),
         patch.object(cli, "apply_model", measure("inference_s", cli.apply_model)),
-        patch.object(cli, "save_audio", measure("pcm_write_s", cli.save_audio)),
+        patch.object(cli, "save_audio", measure("pcm_write_s", save_pcm)),
     ):
         cli.main(args)
     report.write_text(json.dumps({key: round(value, 3) for key, value in timings.items()}))

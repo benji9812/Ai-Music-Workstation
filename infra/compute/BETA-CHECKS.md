@@ -47,11 +47,14 @@ The review web lockfile moved to Vite 8.4.5 and Vitest 5.0.3. npm audit
 reported 0 findings after a clean install with scripts disabled, down from
 24 (all development dependencies). The root and Edge locks reported 0.
 The six .NET projects reported no vulnerable packages including transitives.
-Python pins matched the existing environment, but PyPI reported advisories
-for 19 of 119 unique versions checked, including torch, Starlette, aiohttp
-and Pillow. These include optional dependencies. Reachability and compatible
-patched versions still need validation in an isolated environment before
-release. Never load user-provided model checkpoints.
+The initial Python audit flagged 19 pinned package names, including torch,
+Starlette, aiohttp and Pillow. The subsequent release-security review
+classified their dependency graphs, verified replacements with isolated
+tests, and moved the reviewed worker onto a verified Torch 2.13.0/cu126
+candidate. The final package-level scan of 116 public versions returned
+no affected versions. See [the Python release security review](PYTHON-RELEASE-SECURITY.md)
+for scope, timings and remaining hosted/native verification. Never load
+user-provided model checkpoints.
 
 ## Local playback check
 

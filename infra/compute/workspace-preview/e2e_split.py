@@ -75,13 +75,15 @@ def run(require_fresh=False):
         def state(headers=a):
             return c.get(EDGE + "split-status", headers=headers, params={"jobId": job})
 
-        def poll(done, seconds=250, check_selection=True):
+        def poll(done, seconds=250, check_selection=True, observe=None):
             end = time.monotonic() + seconds
             while time.monotonic() < end:
                 rr = state()
                 assert rr.status_code == 200, ("status", rr.status_code)
                 state_data = rr.json()
                 assert state_data["status"] != "failed", ("import failed",)
+                if observe is not None:
+                    observe(state_data)
                 if done(state_data):
                     return state_data
                 if check_selection:
@@ -145,7 +147,20 @@ def run(require_fresh=False):
             result.json().get("error"),
         )
         job = result.json()["jobId"]
-        first = poll(lambda s: s["status"] == "succeeded", check_selection=False)
+        assert re.fullmatch(UUID, job)
+        first_original = None
+
+        def observe_original(state_data):
+            nonlocal first_original
+            if first_original is None and state_data.get("originalUrl"):
+                available = round(time.monotonic() - start, 1)
+                check_private(state_data["originalUrl"])
+                assert state(b).status_code == 404
+                first_original = {"first_original_seconds": available,
+                                  "original_before_analysis": state_data["status"] != "succeeded"}
+
+        first = poll(lambda s: s["status"] == "succeeded", check_selection=False, observe=observe_original)
+        assert first_original is not None
         basic = first["analysis"]
         if require_fresh:
             assert first["stems"] == {} and first["selected"] == [] and first["selectionStatus"] is None
@@ -176,6 +191,7 @@ def run(require_fresh=False):
             json.dumps(
                 {
                     "original_verified_without_stems": True,
+                    **first_original,
                     "seconds": round(time.monotonic() - start, 1),
                 }
             ),

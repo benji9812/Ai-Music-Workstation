@@ -40,9 +40,27 @@ try {
     CREATE POLICY test_other_policy ON storage.objects FOR SELECT TO authenticated USING (true);
   `);
   await db.exec(sql);
-  for (const migration of ["catalog.sql", "split.sql", "retry-split.sql"]) {
+  for (const migration of ["catalog.sql", "split.sql"]) {
     await db.exec(await readFile(new URL(migration, import.meta.url), "utf8"));
   }
+  const preflightSQL = await readFile(new URL("preflight.sql", import.meta.url), "utf8");
+  const preflight = async () => {
+    const results = await db.exec(preflightSQL);
+    const row = results.find(result => result.rows.length === 1)?.rows[0];
+    assert.ok(row);
+    assert.equal(Number(row.rpc_count), 13);
+    assert.equal(Number(row.service_execute_count), 13);
+    assert.equal(Number(row.client_execute_count), 0);
+    assert.equal(Number(row.rls_tables), 2);
+    assert.equal(Number(row.client_read_count), 0);
+    assert.equal(row.bucket_public, false);
+    assert.equal(Number(row.bucket_bytes), 20971520);
+    assert.equal(Number(row.restrictive_policies), 1);
+    return [row.bounded_reimport_installed, row.expiry_status_installed];
+  };
+  assert.deepEqual(await preflight(), [false, false]);
+  await db.exec(await readFile(new URL("retry-split.sql", import.meta.url), "utf8"));
+  assert.deepEqual(await preflight(), [true, true]);
   await db.query("INSERT INTO auth.users VALUES ($1),($2),($3)", [ownerA,ownerB,stranger]);
   assert.equal(await one("SELECT public.aimw_wp_allowed($1)", [ownerA]), false);
   assert.equal((await one("SELECT public.aimw_wp_prepare($1,'.mp3',1024)", [stranger])).error, "denied");

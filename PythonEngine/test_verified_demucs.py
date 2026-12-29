@@ -7,7 +7,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from verified_demucs import CHECKPOINTS, Checkpoint, ModelVerificationError, copy_verified_checkpoint, get_model_from_args
+from verified_demucs import CHECKPOINTS, Checkpoint, ModelVerificationError, copy_verified_checkpoint, get_model_from_args, load_track, save_pcm
 
 
 class VerifiedCheckpointTests(unittest.TestCase):
@@ -53,3 +53,27 @@ class VerifiedCheckpointTests(unittest.TestCase):
             with self.assertRaises(ModelVerificationError):
                 get_model_from_args(args)
             loader.assert_not_called()
+
+    def test_existing_pcm_backend_preserves_shape_and_clipping(self):
+        import soundfile
+        import torch
+
+        wav = torch.tensor([[0.5, 2.0, -0.5], [-2.0, 0.0, 0.25]], dtype=torch.float32)
+        target = Path(self.temp.name) / "stereo.wav"
+        save_pcm(wav, target, 44100)
+        data, rate = soundfile.read(target, dtype="float32", always_2d=True)
+        self.assertEqual(rate, 44100)
+        self.assertEqual(data.shape, (3, 2))
+        self.assertEqual(soundfile.info(target).subtype, "PCM_16")
+        self.assertLess(float(abs(data).max()), 1)
+        self.assertAlmostEqual(float(data[0, 0]), 0.5 / 2.02, places=4)
+
+    def test_local_decode_fallback_does_not_require_torchcodec(self):
+        import soundfile
+        import numpy as np
+
+        target = Path(self.temp.name) / "mono.wav"
+        soundfile.write(target, np.zeros(441, dtype=np.float32), 44100)
+        with patch("demucs.audio.AudioFile.read", side_effect=FileNotFoundError):
+            data = load_track(target, audio_channels=2, samplerate=44100)
+        self.assertEqual(tuple(data.shape), (2, 441))

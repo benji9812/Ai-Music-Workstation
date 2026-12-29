@@ -1,4 +1,4 @@
-# Runtime requirements. Install the matching CPU or CUDA Torch pair first.
+# Runtime requirements. Install the reviewed CPU or CUDA 12.6 Torch/TorchAudio pair first.
 -c requirements-constraints.txt
 
 # API, worker and local tooling
@@ -15,5 +15,5 @@ demucs==4.0.1
 librosa==0.11.0
 numpy==2.3.5
 soundfile==0.13.1
-torch==2.7.1
-torchaudio==2.7.1
+torch==2.13.0
+torchaudio==2.11.0

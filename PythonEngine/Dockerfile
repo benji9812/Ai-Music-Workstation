@@ -10,7 +10,7 @@ WORKDIR /app
 
 COPY requirements.txt requirements-constraints.txt requirements-tooling.txt ./
 RUN python -m pip install --no-cache-dir --only-binary=:all: -r requirements-tooling.txt \
-    && python -m pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu torch==2.7.1 torchaudio==2.7.1 \
+    && python -m pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu torch==2.13.0 torchaudio==2.11.0 \
     && python -m pip install --no-cache-dir -r requirements.txt \
     && python -m pip check
 
