@@ -115,3 +115,43 @@ account. Repeat on the same fixtures without resetting. Use
 early original playback and pitch/tempo/seek/mixer in the live protected
 browser without leaking signed grants. Capture the precise SHA and
 test results. Stop the worker or leave it running only as agreed.
+
+## Optional persistent Preview library (release candidate)
+
+The panel layout and timestamp/seek UI do not require a database change.
+Keep `VITE_WORKSPACE_LIBRARY` **unset** in the currently working Preview. Only
+after reviewing this candidate and approving a release on the isolated ref:
+
+1. Verify the isolated project ref and existing split + retry schema with
+   read-only `preflight.sql`. The current baseline is 13 RPCs and 2 RLS tables;
+   no client reads/execute; private storage unchanged.
+2. Apply **only** the additive `library.sql` once. Never rerun the initial
+   queue/storage migrations or alter production. The postflight now expects
+   14 RPCs (all 14 available only to service_role), 3 RLS tables, zero client
+   executes and direct reads. Other preflight fields remain unchanged.
+3. Deploy the reviewed Edge source preserving exact allowed protected origins,
+   existing worker configuration and JWT verification mode. Verify a permitted
+   origin and the rejection of a foreign origin. Library routes derive the
+   account from the existing checked user token; clients cannot choose an
+   owner, access the private table directly, or write new jobs/media.
+4. Only then enable `VITE_WORKSPACE_LIBRARY=true` on a new protected isolated
+   Preview. Verify with the two existing approved accounts and cached
+   fixtures: list, re-open with refreshed signed grants, title/artist edits,
+   decimal section timestamps, save/reload across song switch and logout,
+   stale-revision failure and cross-account denial. Do not spend fresh
+   capacity, delete any media, or benchmark production.
+5. If the check fails, keep the existing protected release or build with the
+   flag unset. The migration is additive; leave existing private library rows
+   intact. Do not delete the table as a rollback.
+
+The library stores editable metadata keyed to succeeded parent jobs. Removing
+an entry explicitly removes only that account's saved metadata, not audio,
+cached stems or jobs. Re-importing the same approved recording recreates
+default metadata only if the user removed the saved entry; otherwise it
+preserves title/artist/sections. Structure edits autosave after 600 ms, validate
+against actual duration with fractional seconds, and block song switch/logout
+while unsaved. Invalid edits and failed/stale writes retain the draft with a
+retry/discard path. Preview automatic structure analysis and lyrics
+transcription remain unavailable; users can manually create sections. No
+migration, live-function deploy, or Preview flag activation is implied by
+passing the synthetic local suite.

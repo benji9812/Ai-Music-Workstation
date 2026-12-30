@@ -19,7 +19,7 @@ const auth = vi.hoisted(() => {
 vi.mock("./store/authStore", () => ({useAuthStore:()=>auth}));
 vi.mock("./lib/supabaseClient", () => ({supabase:{auth:{getSession:async()=>({data:{session:auth.session}})}}}));
 vi.mock("./lib/workspacePreview", async importOriginal => ({
-  ...await importOriginal<typeof import("./lib/workspacePreview")>(), WORKSPACE_PREVIEW:true, STRICT_LINK_PREVIEW:true,
+  ...await importOriginal<typeof import("./lib/workspacePreview")>(), WORKSPACE_PREVIEW:true, STRICT_LINK_PREVIEW:true, PREVIEW_LIBRARY:false,
 }));
 vi.mock("./lib/pitch", () => ({
   createPitchBus: () => ({ setPitch: vi.fn(), resume: async () => {}, dispose: vi.fn(), input: {} }),

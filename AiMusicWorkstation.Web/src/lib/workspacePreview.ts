@@ -87,6 +87,7 @@ async function call<T>(path: string, token: string, signal: AbortSignal, payload
   });
   if (response.status === 422 && (path === "/catalog" || path === "/catalog-import")) throw new Error(UNVERIFIED_LINK);
   if (response.status === 401 || response.status === 403) throw new Error("Sign in with an approved Preview account.");
+  if (response.status === 409 && path.startsWith("/library-")) throw new Error("This song changed elsewhere. Discard the unsaved draft, refresh the library, and reopen it before editing again.");
   if (response.status === 409 || response.status === 429) throw new Error("Preview queue is full or the job has already moved on.");
   if (!response.ok) throw new Error(`The Preview API returned HTTP ${response.status}.`);
   return response.json();
@@ -220,4 +221,51 @@ async function waitForPreview(
     await delay(2500, wait);
   }
   throw new Error("Analysis is still unavailable. The PC may be asleep or the worker was interrupted.");
+}
+
+// Preview library is intentionally opt-in after the isolated migration is deployed.
+export const PREVIEW_LIBRARY = WORKSPACE_PREVIEW && import.meta.env.VITE_WORKSPACE_LIBRARY === "true";
+export type PreviewLibrarySection = {label: string; start: number; end: number};
+export type PreviewLibraryEntry = {
+  job_id: string; title: string; artist: string; sections: PreviewLibrarySection[];
+  revision: number; updated_at: string; catalog: boolean; durationSeconds: number;
+};
+
+function libraryEntry(value: unknown): PreviewLibraryEntry {
+  if (!value || typeof value !== "object") throw new Error("Invalid library response.");
+  const item = value as PreviewLibraryEntry;
+  if (typeof item.job_id !== "string" || !ID.test(item.job_id) || typeof item.title !== "string" || typeof item.artist !== "string" ||
+      !Number.isInteger(item.revision) || item.revision < 1 || typeof item.catalog !== "boolean" ||
+      typeof item.updated_at !== "string" || !Number.isFinite(item.durationSeconds) || item.durationSeconds <= 0 ||
+      !Array.isArray(item.sections) || item.sections.some(section => !section || typeof section.label !== "string" ||
+        !Number.isFinite(section.start) || !Number.isFinite(section.end) || section.start < 0 ||
+        section.start >= section.end || section.end > item.durationSeconds + 0.001)) {
+    throw new Error("Invalid library response.");
+  }
+  return item;
+}
+
+export async function listPreviewLibrary(token: string, signal: AbortSignal): Promise<PreviewLibraryEntry[]> {
+  const values = await call<unknown>("/library-list", token, signal);
+  if (!Array.isArray(values)) throw new Error("Invalid library response.");
+  return values.map(libraryEntry);
+}
+
+export async function ensurePreviewLibrary(jobId: string, metadata: {title: string; artist: string}, token: string, signal: AbortSignal) {
+  const data = libraryEntry(await call<unknown>("/library-ensure", token, signal, {jobId, data:metadata}));
+  if (data.job_id !== jobId) throw new Error("Unexpected saved song.");
+  return data;
+}
+
+export async function patchPreviewLibrary(entry: PreviewLibraryEntry, patch: {title?: string; artist?: string; sections?: PreviewLibrarySection[]}, token: string, signal: AbortSignal) {
+  const data = libraryEntry(await call<unknown>("/library-patch", token, signal,
+    {jobId:entry.job_id, data:{...patch, revision:entry.revision}}));
+  if (data.job_id !== entry.job_id || data.revision !== entry.revision + 1) throw new Error("Unexpected saved song revision.");
+  return data;
+}
+
+export async function removePreviewLibrary(entry: PreviewLibraryEntry, token: string, signal: AbortSignal) {
+  const data = await call<{removed?: boolean}>("/library-remove", token, signal,
+    {jobId:entry.job_id, data:{revision:entry.revision}});
+  if (!data?.removed) throw new Error("Library removal was not confirmed.");
 }

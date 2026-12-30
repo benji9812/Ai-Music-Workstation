@@ -44,14 +44,14 @@ try {
     await db.exec(await readFile(new URL(migration, import.meta.url), "utf8"));
   }
   const preflightSQL = await readFile(new URL("preflight.sql", import.meta.url), "utf8");
-  const preflight = async () => {
+  const preflight = async (libraryInstalled = false) => {
     const results = await db.exec(preflightSQL);
     const row = results.find(result => result.rows.length === 1)?.rows[0];
     assert.ok(row);
-    assert.equal(Number(row.rpc_count), 13);
-    assert.equal(Number(row.service_execute_count), 13);
+    assert.equal(Number(row.rpc_count), libraryInstalled ? 14 : 13);
+    assert.equal(Number(row.service_execute_count), libraryInstalled ? 14 : 13);
     assert.equal(Number(row.client_execute_count), 0);
-    assert.equal(Number(row.rls_tables), 2);
+    assert.equal(Number(row.rls_tables), libraryInstalled ? 3 : 2);
     assert.equal(Number(row.client_read_count), 0);
     assert.equal(row.bucket_public, false);
     assert.equal(Number(row.bucket_bytes), 20971520);
@@ -214,6 +214,43 @@ try {
     assert.equal(await one("SELECT has_function_privilege($1,'public.aimw_wp_select_split(uuid,uuid,text[])','EXECUTE')", [role]), false);
   }
 
+  await db.exec(await readFile(new URL("library.sql", import.meta.url), "utf8"));
+  assert.deepEqual(await preflight(true), [true, true]);
+  const library = (owner, action, id, fields = {}) => one(
+    "SELECT public.aimw_wp_library($1,$2,$3,$4::jsonb)", [owner,action,id,JSON.stringify(fields)]);
+  const entry = await library(ownerA,"ensure",catalog.id);
+  assert.equal(entry.title,"Vocal Sample 37");
+  assert.equal(entry.revision,1);
+  assert.deepEqual(await library(ownerB,"list",null),[]);
+  assert.equal((await library(ownerB,"patch",catalog.id,{revision:1,title:"wrong"})).error,"not_found");
+  assert.equal((await library(stranger,"list",null)).error,"denied");
+  assert.equal((await library(ownerA,"ensure",child.id)).error,"not_found");
+  const sections=[{label:"Intro",start:0.125,end:1.75},{label:"Verse",start:1.75,end:3}];
+  const changed=await library(ownerA,"patch",catalog.id,{revision:1,title:"My mix",sections});
+  assert.equal(changed.revision,2);
+  assert.deepEqual(changed.sections,sections);
+  assert.equal((await library(ownerA,"ensure",catalog.id)).title,"My mix");
+  assert.equal((await library(ownerA,"patch",catalog.id,{revision:1,title:"stale"})).error,"conflict");
+  assert.equal((await library(ownerA,"patch",catalog.id,{revision:2,sections:[{label:"Bad",start:3,end:2}]})).error,"bad_input");
+  const otherJob = randomUUID();
+  await db.query("INSERT INTO aimw_preview.jobs(id,owner_id,original_suffix,expected_bytes,status,mode,uploaded_at,completed_lease_id,analysis) VALUES($1,$2,'.wav',1024,'succeeded','quick',now(),$3,$4)",[otherJob,ownerA,randomUUID(),meta]);
+  const secondEntry=await library(ownerA,"ensure",otherJob,{title:"Second fixture",artist:"Synthetic"});
+  assert.equal(secondEntry.revision,1);
+  assert.equal((await library(ownerA,"list",null)).length,2);
+  const reopened=(await library(ownerA,"list",null)).find(row=>row.job_id===catalog.id);
+  assert.deepEqual(reopened.sections,sections);
+  assert.equal(reopened.title,"My mix");
+  const emptied=await library(ownerA,"patch",catalog.id,{revision:2,sections:[]});
+  assert.deepEqual(emptied.sections,[]);
+  assert.equal((await library(ownerA,"remove",catalog.id,{revision:3})).removed,true);
+  assert.equal((await library(ownerA,"list",null)).length,1);
+  assert.equal((await status()).cached_assets.vocals,firstVoice);
+  for (const role of ["anon","authenticated"]) {
+    assert.equal(await one("SELECT has_function_privilege($1,'public.aimw_wp_library(uuid,text,uuid,jsonb)','EXECUTE')",[role]),false);
+    assert.equal(await one("SELECT has_table_privilege($1,'aimw_preview.library_entries','SELECT')",[role]),false);
+  }
+  assert.equal(await one("SELECT has_function_privilege('service_role','public.aimw_wp_library(uuid,text,uuid,jsonb)','EXECUTE')"),true);
+  console.log("Library verified: independent saved songs, edits, empty sections, conflict protection and cross-account denial.");
   console.log("Isolated SQL verified: owner/lease protection, bounded recovery, queue limits, and optional stems with cached reuse.");
 } finally {
   await db.close();

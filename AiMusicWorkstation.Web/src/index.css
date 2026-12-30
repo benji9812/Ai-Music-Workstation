@@ -750,3 +750,44 @@ body {
     border-color: var(--neon-cyan);
     color: var(--neon-cyan);
 }
+
+/* Flexible workstation layout: all panels remain discoverable in the view bar. */
+.workstation { flex-direction: column; min-width: 0; width: 100%; }
+.workstation [hidden] { display: none !important; }
+.workspace-view-bar { position: sticky; top: 0; z-index: 20; background: var(--color-surface);
+  border: 1px solid var(--color-border); border-radius: 10px; padding: 10px;
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.workspace-view-bar h1 { margin: 0; font-size: 15px; }
+.workspace-panel-buttons { display: flex; gap: 6px; flex-wrap: wrap; flex: 1; }
+.workspace-panel-buttons .toggle-btn { padding: 5px 8px; font-size: 11px; }
+.workstation-columns { display: flex; gap: 10px; min-width: 0; flex: 1; align-items: stretch; }
+.workstation .col-main { min-width: min(320px, 100%); flex: 1 1 420px; }
+.workspace-panel-stack { display: flex; flex-direction: column; gap: 10px; }
+.lyrics-panel { flex: 1; min-height: 220px; }
+.lyrics-container { scrollbar-width: none; -ms-overflow-style: none; max-height: min(65vh, 700px); }
+.lyrics-container::-webkit-scrollbar { display: none; }
+.lyric-line { display: flex; align-items: baseline; gap: 8px; width: 100%; text-align: left;
+  background: transparent; border: 1px solid transparent; color: var(--text-main); }
+.lyric-line:focus-visible, .section-row:focus-visible { outline: 2px solid var(--neon-cyan); }
+.lyric-line.active { border-color: var(--glass-hover-border); }
+.lyric-timestamp { flex: 0 0 auto; color: #a0a0a0; }
+.section-row { width: 100%; text-align: left; gap: 8px; }
+.empty-panel { text-align: center; opacity: .7; }
+@media (max-width: 1100px) {
+  .workstation-columns { flex-wrap: wrap; }
+  .workstation .col-main { flex: 1 1 360px; }
+  .workstation .col-sections { flex: 1 1 220px; }
+}
+@media (max-width: 700px) {
+  .workstation-columns { flex-direction: column; }
+  .workstation .col-library, .workstation .col-analysis, .workstation .col-main, .workstation .col-sections {
+    width: 100%; min-width: 0; flex: 1 1 auto;
+  }
+  .workstation .library-shell { width: 100%; }
+  .workspace-view-bar { position: static; }
+  .workspace-panel-buttons { flex-basis: 100%; }
+}
+
+.library-song { display: flex; flex-direction: column; width: 100%; text-align: left; }
+.library-song[aria-current="true"] { border-color: var(--neon-cyan); }
+.library-song strong, .library-song span { overflow-wrap: anywhere; }

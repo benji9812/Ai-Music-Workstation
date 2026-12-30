@@ -305,6 +305,7 @@ export function makeHandler(config: Config, http: typeof fetch = fetch) {
         prepare: "POST", submit: "POST", status: "GET", asset: "GET", catalog: "POST",
         claim: "POST", finish: "POST", "upload-stems": "POST", "source-ready": "POST",
         "catalog-import": "POST", "split-status": "GET", "select-stems": "POST", "finish-split": "POST",
+        "library-list": "GET", "library-ensure": "POST", "library-patch": "POST", "library-remove": "POST",
       } as Record<string, string>)[action];
       if (!method || !["POST", "GET"].includes(method)) throw new Rejected(404, "not_found");
       if (req.method === "OPTIONS" && cors) {
@@ -323,6 +324,20 @@ export function makeHandler(config: Config, http: typeof fetch = fetch) {
       }
 
       const owner = await browserUser(req);
+      if (["library-list","library-ensure","library-patch","library-remove"].includes(action)) {
+        if (!requestOrigin || ![webOrigin, ...splitOrigins].includes(requestOrigin)) throw new Rejected(403,"origin_denied");
+        const operation = action.slice("library-".length);
+        const b = operation === "list" ? {} : await readBody(req);
+        const result = await rpc("library", {
+          p_owner: owner, p_action: operation, p_id: operation === "list" ? null : id(b.jobId),
+          p_data: operation === "list" ? {} : object(b.data),
+        });
+        if (operation === "list" && Array.isArray(result)) return send(200,cors,result);
+        const value = object(result);
+        if (typeof value.error === "string")
+          throw new Rejected(namedErrors[value.error] ?? 503, namedErrors[value.error] ? value.error : "unavailable");
+        return send(200,cors,value);
+      }
       if (["catalog-import","split-status","select-stems"].includes(action)) {
         if (!requestOrigin || !splitOrigins.includes(requestOrigin)) throw new Rejected(403,"origin_denied");
         if (action === "catalog-import") {

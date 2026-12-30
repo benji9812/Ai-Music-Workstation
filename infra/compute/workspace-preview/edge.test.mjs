@@ -297,3 +297,24 @@ test("diminished chord metadata survives exact UTF-8-independent validation", as
   }));
   assert.equal((await handler(localWorker("finish",{jobId,leaseId,analysis}))).status,200);
 });
+
+test("private library uses the verified account, rejects foreign origin and does not expose media grants", async () => {
+  const calls = [];
+  const handler = makeHandler(config, mockFetch((path, body) => {
+    if (path.endsWith("_allowed")) return true;
+    if (path.endsWith("_library")) {
+      calls.push(body);
+      return body.p_action === "list" ? [] : {job_id: jobId, revision: 1};
+    }
+    assert.fail("Unexpected backend call");
+  }));
+  const denied = await handler(browser("library-list", {origin: "https://unrelated.vercel.app"}));
+  assert.equal(denied.status,403);
+  const read = await handler(browser("library-list"));
+  assert.deepEqual(await read.json(),[]);
+  const write = await handler(browser("library-patch", {body:{jobId,ownerId:userB,data:{revision:1,title:"Synthetic"}}}));
+  assert.equal(write.status,200);
+  assert.equal(calls[1].p_owner,userA);
+  assert.equal(calls[1].p_action,"patch");
+  assert.equal(calls[1].p_id,jobId);
+});

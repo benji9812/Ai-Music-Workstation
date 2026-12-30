@@ -8,10 +8,13 @@ import { supabase } from "./lib/supabaseClient";
 import { LoginForm } from "./components/LoginForm";
 import { RegisterForm } from "./components/RegisterForm";
 import { Landing } from "./Landing";
+import { LyricsPanel, formatTimestamp } from "./components/LyricsPanel";
 import { OptionalStemSelection } from "./components/OptionalStemSelection";
 import { useAuthStore } from "./store/authStore";
 import { WORKSPACE_PREVIEW, STRICT_LINK_PREVIEW, CATALOG_SAMPLE_URL, runCatalogPreview,
   runWorkspacePreview, readPreviewStatus, selectPreviewStems, type PreviewStem, type PreviewStatus, type WorkspaceMode } from "./lib/workspacePreview";
+import { PreviewLibrary } from "./components/PreviewLibrary";
+import { PREVIEW_LIBRARY, listPreviewLibrary, ensurePreviewLibrary, patchPreviewLibrary, removePreviewLibrary, type PreviewLibraryEntry } from "./lib/workspacePreview";
 import { useLibrary } from "./lib/useLibrary";
 import { activeChannels, alignChannels, playChannels, setSpeed } from "./lib/transport";
 import { runAnalysisJob } from "./lib/pollJob";
@@ -68,15 +71,8 @@ type EditableSection = {
   end: string;
 };
 
-const formatTime = (sec: number) => {
-  if (!Number.isFinite(sec) || sec < 0) return "00:00";
-  const m = Math.floor(sec / 60);
-  const s = Math.floor(sec % 60);
-  return `${m.toString().padStart(2, "0")}:${s.toString().padStart(2, "0")}`;
-};
-
 const parseTimeInput = (value: string) => {
-  const match = value.trim().match(/^(\d+):([0-5]\d)$/);
+  const match = value.trim().match(/^(\d+):([0-5]\d(?:\.\d{1,3})?)$/);
   if (!match) return null;
   const minutes = Number(match[1]);
   const seconds = Number(match[2]);
@@ -87,11 +83,12 @@ const toEditableSections = (sections: Section[]) =>
   sections.map((sec, idx) => ({
     id: `${sec.label}-${sec.start}-${sec.end}-${idx}`,
     label: sec.label,
-    start: formatTime(sec.start),
-    end: formatTime(sec.end),
+    start: formatTimestamp(sec.start),
+    end: formatTimestamp(sec.end),
   }));
 
-const validateStructureEdits = (sections: EditableSection[]) => {
+const validateStructureEdits = (sections: EditableSection[], duration: number) => {
+  if (sections.length > 128) return {error:"At most 128 sections can be saved."};
   const parsed = sections.map((sec, idx) => {
     const start = parseTimeInput(sec.start);
     const end = parseTimeInput(sec.end);
@@ -105,9 +102,9 @@ const validateStructureEdits = (sections: EditableSection[]) => {
 
   for (const sec of parsed) {
     if (sec.start === null || sec.end === null) {
-      return { error: `Invalid time for "${sec.label}". Use MM:SS.` };
+      return { error: `Invalid time for "${sec.label}". Use MM:SS or MM:SS.mmm.` };
     }
-    if (sec.start < 0 || sec.end <= sec.start) {
+    if (sec.start < 0 || sec.end <= sec.start || sec.end > duration + 0.001 || sec.label.length > 100) {
       return {
         error: `Section "${sec.label}" must have a valid start/end time.`,
       };
@@ -124,7 +121,7 @@ const validateStructureEdits = (sections: EditableSection[]) => {
   }
 
   return {
-    sections: parsed.map((sec) => ({
+    sections: sorted.map((sec) => ({
       label: sec.label,
       start: sec.start ?? 0,
       end: sec.end ?? 0,
@@ -133,6 +130,9 @@ const validateStructureEdits = (sections: EditableSection[]) => {
 };
 
 type SongStructurePanelProps = {
+  canSave: boolean;
+  duration: number;
+  onDirtyChange: (dirty: boolean) => void;
   structure: StructureResult | null;
   isStructureLoading: boolean;
   onJumpToTime: (time: number) => void;
@@ -142,6 +142,7 @@ type SongStructurePanelProps = {
 };
 
 function SongStructurePanel({
+  canSave, duration, onDirtyChange,
   structure,
   isStructureLoading,
   onJumpToTime,
@@ -155,6 +156,13 @@ function SongStructurePanel({
   );
   const [editError, setEditError] = React.useState<string | null>(null);
   const [isSaving, setIsSaving] = React.useState(false);
+  const [dirty, setDirty] = React.useState(false);
+  const [saved, setSaved] = React.useState(false);
+  const savingRef = React.useRef(false);
+  const saveRef = React.useRef(onSaveSections);
+  React.useEffect(() => { saveRef.current = onSaveSections; }, [onSaveSections]);
+  const markDirty = () => { setDirty(true); onDirtyChange(true); setSaved(false); setEditError(null); };
+  React.useEffect(() => () => onDirtyChange(false), [onDirtyChange]);
 
   React.useEffect(() => {
     if (!isEditing) {
@@ -164,8 +172,10 @@ function SongStructurePanel({
 
   const toggleEdit = () => {
     if (isEditing) {
-      handleSave();
+      if (dirty) void handleSave(true); else setIsEditing(false);
     } else {
+      if (!canSave || isStructureLoading) return;
+      setSaved(false);
       setIsEditing(true);
       setEditError(null);
       setDraftSections(toEditableSections(structure?.sections ?? []));
@@ -173,48 +183,60 @@ function SongStructurePanel({
   };
 
   const updateDraft = (index: number, patch: Partial<EditableSection>) => {
+    if (savingRef.current) return;
+    markDirty();
     setDraftSections((prev) =>
       prev.map((sec, idx) => (idx === index ? { ...sec, ...patch } : sec)),
     );
   };
 
   const handleDelete = (index: number) => {
+    if (savingRef.current) return;
+    markDirty();
     setDraftSections((prev) => prev.filter((_, idx) => idx !== index));
   };
 
   const handleAddSection = () => {
-    setDraftSections((prev) => {
-      const lastEnd =
-        prev.length > 0 ? (parseTimeInput(prev[prev.length - 1].end) ?? 0) : 0;
-      const start = lastEnd;
-      const end = lastEnd + 10;
-      return [
-        ...prev,
-        {
-          id: `new-${Date.now()}-${prev.length}`,
-          label: `Section ${prev.length + 1}`,
-          start: formatTime(start),
-          end: formatTime(end),
-        },
-      ];
-    });
+    if (savingRef.current) return;
+    if (draftSections.length >= 128) { setEditError("At most 128 sections can be saved."); return; }
+    const lastEnd = draftSections.reduce((max, section) => Math.max(max, parseTimeInput(section.end) ?? 0), 0);
+    if (lastEnd >= duration) { setEditError("No unused space after the last section. Edit an earlier section first."); return; }
+    markDirty();
+    setDraftSections(previous => [...previous, {
+      id: `new-${crypto.randomUUID()}`, label: `Section ${previous.length + 1}`,
+      start:formatTimestamp(lastEnd), end:formatTimestamp(Math.min(duration,lastEnd+10)),
+    }]);
   };
 
-  const handleSave = async () => {
+  const handleSave = React.useCallback(async (done = false) => {
+    if (!dirty || savingRef.current || !canSave) return;
     setEditError(null);
-    const validation = validateStructureEdits(draftSections);
+    const validation = validateStructureEdits(draftSections, duration);
     if (!validation.sections) {
       setEditError(validation.error ?? "Invalid structure data.");
       return;
     }
+    savingRef.current = true;
     setIsSaving(true);
     try {
-      await onSaveSections(validation.sections);
-      setIsEditing(false);
+      await saveRef.current(validation.sections);
+      setDirty(false);
+      onDirtyChange(false);
+      setSaved(true);
+      if (done) setIsEditing(false);
+    } catch (e) {
+      setEditError(e instanceof Error ? e.message : "Could not save your edits. Retry or discard.");
     } finally {
+      savingRef.current = false;
       setIsSaving(false);
     }
-  };
+  }, [dirty, canSave, draftSections, duration, onDirtyChange]);
+
+  React.useEffect(() => {
+    if (!isEditing || !dirty || editError || isSaving) return;
+    const timer = setTimeout(() => { void handleSave(); }, 600);
+    return () => clearTimeout(timer);
+  }, [isEditing, dirty, editError, isSaving, handleSave]);
 
   return (
     <div className="glass-panel" style={{ flex: 1 }}>
@@ -230,13 +252,18 @@ function SongStructurePanel({
             <button
               className="btn-primary"
               style={{ padding: "4px 10px", fontSize: "10px" }}
-              onClick={handleSave}
-              disabled={isSaving}
+              onClick={() => void handleSave()}
+              disabled={isSaving || !dirty}
             >
               {isSaving ? "Saving…" : "Save"}
             </button>
           )}
+          {isEditing && dirty && <button className="btn-icon" disabled={isSaving} onClick={() => {
+            setDraftSections(toEditableSections(structure?.sections ?? []));
+            setDirty(false); onDirtyChange(false); setEditError(null); setIsEditing(false);
+          }}>Discard draft</button>}
           <button
+            disabled={!canSave || isSaving || isStructureLoading}
             className="toggle-btn"
             data-active={isEditing ? "true" : "false"}
             onClick={toggleEdit}
@@ -253,6 +280,7 @@ function SongStructurePanel({
           </button>
         </div>
       </div>
+      {isEditing && <p role="status">{isSaving ? "Saving to library…" : dirty ? "Unsaved edits — finish or discard before switching songs." : saved ? "Saved to library." : "Changes save automatically."}</p>}
       <div
         className={`panel-content-collapsible ${isFolded ? "is-folded" : ""}`}
         style={{ flex: 1, display: "flex", flexDirection: "column" }}
@@ -295,12 +323,14 @@ function SongStructurePanel({
                         onChange={(e) =>
                           updateDraft(idx, { label: e.target.value })
                         }
+                        disabled={isSaving}
                         aria-label={`Section ${idx + 1} name`}
                       />
                       <button
                         className="btn-icon"
                         style={{ fontSize: "14px", color: "#ff4444" }}
                         onClick={() => handleDelete(idx)}
+                        disabled={isSaving}
                         aria-label={`Delete section ${idx + 1}`}
                       >
                         🗑
@@ -319,6 +349,7 @@ function SongStructurePanel({
                           updateDraft(idx, { start: e.target.value })
                         }
                         placeholder="MM:SS"
+                        disabled={isSaving}
                         aria-label={`Section ${idx + 1} start time`}
                       />
                       <span style={{ fontSize: "10px", color: "#777" }}>
@@ -336,6 +367,7 @@ function SongStructurePanel({
                           updateDraft(idx, { end: e.target.value })
                         }
                         placeholder="MM:SS"
+                        disabled={isSaving}
                         aria-label={`Section ${idx + 1} end time`}
                       />
                     </div>
@@ -345,6 +377,7 @@ function SongStructurePanel({
               <button
                 className="btn-primary mt-2"
                 style={{ width: "100%" }}
+                disabled={isSaving}
                 onClick={handleAddSection}
               >
                 + Add Section
@@ -362,12 +395,12 @@ function SongStructurePanel({
                 </div>
               )}
             </>
-          ) : structure?.sections ? (
+          ) : structure?.sections?.length ? (
             structure.sections.map((sec: Section, idx: number) => (
-              <div
+              <button type="button"
                 key={idx}
-                className="glass-panel-inner mb-1 flex justify-between items-center cursor-pointer hover:border-cyan"
-                onClick={() => onJumpToTime(parseFloat(String(sec.start)))}
+                className="glass-panel-inner section-row mb-1 flex justify-between items-center cursor-pointer hover:border-cyan"
+                onClick={() => onJumpToTime(sec.start)}
               >
                 <span
                   style={{
@@ -379,9 +412,9 @@ function SongStructurePanel({
                   {sec.label}
                 </span>
                 <span style={{ color: "var(--neon-cyan)", fontSize: "10px" }}>
-                  {formatTime(sec.start)}
+                  {formatTimestamp(sec.start)}
                 </span>
-              </div>
+              </button>
             ))
           ) : (
             <div
@@ -392,7 +425,7 @@ function SongStructurePanel({
                 marginTop: "20px",
               }}
             >
-              {WORKSPACE_PREVIEW ? "Structure unavailable in Preview" : "Structure not requested"}
+              {canSave ? "No sections yet. Use Edit to create your own." : WORKSPACE_PREVIEW ? PREVIEW_LIBRARY ? "Save a song to the private library to edit its structure." : "Structure unavailable in Preview" : "Structure not requested"}
             </div>
           )}
         </div>
@@ -403,22 +436,7 @@ function SongStructurePanel({
 
 const API_URL = deployment?.gateway ?? "";
 
-export const getActiveLyricIndex = (
-  lyrics: LyricSegment[],
-  current: number,
-) => {
-  let activeIdx = lyrics.findIndex(
-    (l) => l.start <= current && l.end >= current,
-  );
-  if (
-    activeIdx === -1 &&
-    lyrics.length > 0 &&
-    current > lyrics[lyrics.length - 1].end
-  ) {
-    activeIdx = lyrics.length - 1;
-  }
-  return activeIdx;
-};
+export { activeLyricIndex as getActiveLyricIndex } from "./components/LyricsPanel";
 
 export const onImportSuccess = (refreshLibrary: () => void) => {
   refreshLibrary();
@@ -774,6 +792,11 @@ function Workspace() {
   const [showStructure, setShowStructure] = useState(true);
   const [showLibrary, setShowLibrary] = useState(true);
   const [showStemMixer, setShowStemMixer] = useState(true);
+  const [showAnalysis, setShowAnalysis] = useState(true);
+  const [showImport, setShowImport] = useState(true);
+  const [showStats, setShowStats] = useState(true);
+  const [showControls, setShowControls] = useState(true);
+  const [showTransport, setShowTransport] = useState(true);
 
   // API Integration States
   const [result, setResult] = useState<AnalysisResult | null>(null);
@@ -808,11 +831,83 @@ function Workspace() {
   const accountId = session?.user.id;
   const { projects, groups, projectsLoaded, projectError, groupError, pending: libraryPending, fetchLibrary } =
     useLibrary(initialized && !WORKSPACE_PREVIEW ? accountId : undefined, authFetch, API_URL);
+  const [previewEntries, setPreviewEntries] = useState<PreviewLibraryEntry[]>([]);
+  const [previewLibraryLoading, setPreviewLibraryLoading] = useState(false);
+  const [previewLibraryError, setPreviewLibraryError] = useState<string | null>(null);
+  const [previewEntry, setPreviewEntry] = useState<PreviewLibraryEntry | null>(null);
+  const [previewLibraryBusy, setPreviewLibraryBusy] = useState(false);
+  const previewBusyRef = useRef(false);
+  const [structureDirty, setStructureDirty] = useState(false);
+  const structureDirtyRef = useRef(false);
+  const markStructureDirty = React.useCallback((dirty: boolean) => {
+    structureDirtyRef.current = dirty;
+    setStructureDirty(dirty);
+  }, []);
+  const libraryRequest = useRef<AbortController | null>(null);
+  const libraryOperation = useRef<AbortController | null>(null);
+  const libraryToken = React.useCallback(async () => {
+    const {data} = await supabase.auth.getSession();
+    if (!accountId || data.session?.user.id !== accountId) throw new Error("Please sign in again.");
+    return data.session.access_token;
+  }, [accountId]);
+  const reloadPreviewLibrary = React.useCallback(async () => {
+    if (!PREVIEW_LIBRARY || !accountId) return;
+    libraryRequest.current?.abort();
+    const controller = new AbortController();
+    libraryRequest.current = controller;
+    setPreviewLibraryLoading(true);
+    setPreviewLibraryError(null);
+    try {
+      const entries = await listPreviewLibrary(await libraryToken(), controller.signal);
+      if (!controller.signal.aborted) setPreviewEntries(entries);
+    } catch (e) {
+      if (!controller.signal.aborted) setPreviewLibraryError(e instanceof Error ? e.message : "Could not load library.");
+    } finally {
+      if (!controller.signal.aborted) setPreviewLibraryLoading(false);
+    }
+  }, [accountId, libraryToken]);
+  useEffect(() => {
+    void reloadPreviewLibrary();
+    return () => { libraryRequest.current?.abort(); libraryOperation.current?.abort(); };
+  }, [reloadPreviewLibrary]);
+  const rememberEntry = (entry: PreviewLibraryEntry) => {
+    libraryRequest.current?.abort();
+    setPreviewLibraryLoading(false);
+    setPreviewEntries(previous => [entry, ...previous.filter(item => item.job_id !== entry.job_id)]);
+  };
+  const beginLibraryMutation = () => {
+    if (previewBusyRef.current) throw new Error("Another library operation is still in progress.");
+    previewBusyRef.current = true;
+    setPreviewLibraryBusy(true);
+    setPreviewLibraryError(null);
+    const controller = new AbortController();
+    libraryOperation.current = controller;
+    return controller;
+  };
+  const finishLibraryMutation = (controller: AbortController) => {
+    if (libraryOperation.current !== controller) return;
+    libraryOperation.current = null;
+    previewBusyRef.current = false;
+    setPreviewLibraryBusy(false);
+  };
+  const maySwitchSong = () => {
+    if (!structureDirtyRef.current && !previewBusyRef.current) return true;
+    setError("Finish or discard unsaved structure edits before switching songs or logging out.");
+    return false;
+  };
+  useEffect(() => {
+    if (!structureDirty && !previewLibraryBusy) return;
+    const warn = (event: BeforeUnloadEvent) => { event.preventDefault(); event.returnValue = ""; };
+    window.addEventListener("beforeunload", warn);
+    return () => window.removeEventListener("beforeunload", warn);
+  }, [structureDirty, previewLibraryBusy]);
   const [pickedStems, setPickedStems] = useState<PreviewStem[]>([]);
   const [savedStems, setSavedStems] = useState<PreviewStem[]>([]);
   const [selectingStems, setSelectingStems] = useState(false);
   const [previewMode, setPreviewMode] = useState<WorkspaceMode>("quick");
-  const [previewJob, setPreviewJob] = useState<{id: string; owner: string} | null>(null);
+  const [previewJob, setPreviewJob] = useState<{id: string; owner: string; split?: boolean} | null>(null);
+  const [legacyLibraryQuery, setLegacyLibraryQuery] = useState("");
+  const [legacyLibrarySort, setLegacyLibrarySort] = useState("recent");
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
   const [showNewGroupInput, setShowNewGroupInput] = useState(false);
   const [newGroupName, setNewGroupName] = useState("");
@@ -916,7 +1011,16 @@ function Workspace() {
         authFetch, API_URL, "structure", payload, controller.signal,
       );
       if (!data.sections?.length || data.error) throw new Error("No sections found.");
-      if (!controller.signal.aborted) setStructure(data);
+      if (!controller.signal.aborted) {
+        if (currentProjectId) {
+          const resp = await authFetch(`${API_URL}/api/songs/${currentProjectId}/structure`, {
+            method: "PATCH", headers: {"Content-Type":"application/json"}, body: JSON.stringify({sections:data.sections}),
+            signal:controller.signal,
+          });
+          if (!resp.ok) throw new Error("Could not save generated structure.");
+        }
+        if (!controller.signal.aborted) setStructure(data);
+      }
     } catch {
       if (!controller.signal.aborted) setStructureError("Structure unavailable. Check the local model or service.");
     } finally {
@@ -946,6 +1050,7 @@ function Workspace() {
   __testHooks.refreshLibrary = refreshLibrary;
 
   const deleteProject = async (id: string) => {
+    if (!maySwitchSong()) return;
     try {
       await authFetch(
         `${API_URL}/api/library/projects/${id}?deleteFiles=true`,
@@ -960,6 +1065,7 @@ function Workspace() {
   };
 
   const editProject = async (project: SongProject) => {
+    if (!maySwitchSong()) return;
     const title = window.prompt("Update title", project.title)?.trim();
     if (!title) return;
     const artist = window.prompt("Update artist", project.artist)?.trim();
@@ -1133,6 +1239,7 @@ function Workspace() {
   };
 
   const loadProject = async (p: SongProject) => {
+    if (!maySwitchSong()) return;
     resetAnalysis();
     setLoading(false);
     setImportProgress(null);
@@ -1210,7 +1317,6 @@ function Workspace() {
   };
 
   const fileInputRef = useRef<HTMLInputElement>(null);
-  const lyricsScrollRef = useRef<HTMLDivElement>(null);
 
   const pitchShiftRef = useRef<ReturnType<typeof createPitchBus> | null>(null);
   const stemGainNodesRef = useRef<Record<string, GainNode>>({});
@@ -1234,13 +1340,8 @@ function Workspace() {
     await pitchShiftRef.current.resume();
   };
 
-  const isManualScrollRef = useRef<boolean>(false);
-  const manualScrollTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(
-    null,
-  );
   const [isDragging, setIsDragging] = useState(false);
   const [sliderTime, setSliderTime] = useState(0);
-  const lastLyricIndexRef = useRef<number | null>(null);
   const durationGuardRef = useRef(0);
 
   // ── Metronome scheduler refs ────────────────────────────────────────────
@@ -1382,38 +1483,6 @@ function Workspace() {
           setSliderTime(safeCurrent);
         }
 
-        if (
-          result?.lyrics &&
-          !isManualScrollRef.current &&
-          lyricsScrollRef.current
-        ) {
-          const lyrics = result.lyrics;
-          let activeIdx = lyrics.findIndex(
-            (l) => l.start <= current && l.end >= current,
-          );
-          if (
-            activeIdx === -1 &&
-            lyrics.length > 0 &&
-            current > lyrics[lyrics.length - 1].end
-          ) {
-            activeIdx = lyrics.length - 1;
-          }
-          if (activeIdx !== -1 && lastLyricIndexRef.current !== activeIdx) {
-            lastLyricIndexRef.current = activeIdx;
-            const container = lyricsScrollRef.current;
-            const activeElem = container.children[activeIdx] as HTMLElement;
-            if (activeElem) {
-              const scrollTarget =
-                activeElem.offsetTop -
-                container.clientHeight / 2 +
-                activeElem.clientHeight / 2;
-              container.scrollTo({
-                top: scrollTarget,
-                behavior: "smooth",
-              });
-            }
-          }
-        }
       }
     }, 100);
     return () => clearInterval(interval);
@@ -1445,18 +1514,6 @@ function Workspace() {
     tracks.forEach(audio => audio.addEventListener("ended", handleEnded));
     return () => tracks.forEach(audio => audio.removeEventListener("ended", handleEnded));
   }, [repeatEnabled, syncStemsToTime, startMix]);
-
-  const handleManualScroll = (_e: React.UIEvent<HTMLDivElement>) => {
-    isManualScrollRef.current = true;
-    if (manualScrollTimeoutRef.current !== null) {
-      clearTimeout(manualScrollTimeoutRef.current);
-      manualScrollTimeoutRef.current = null;
-    }
-    manualScrollTimeoutRef.current = setTimeout(() => {
-      isManualScrollRef.current = false;
-      manualScrollTimeoutRef.current = null;
-    }, 3000);
-  };
 
   const handlePlayPause = async (restart = false) => {
     if (isCountingIn) { cancelStart(); return; }
@@ -1548,17 +1605,6 @@ function Workspace() {
     }
   }, [currentProjectId, result?.lyrics, authFetch]);
 
-  // Auto-sync structure if a project is created AFTER structure was loaded
-  React.useEffect(() => {
-    if (currentProjectId && structure?.sections && structure.sections.length > 0) {
-      authFetch(`${API_URL}/api/songs/${currentProjectId}/structure`, {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ sections: structure.sections }),
-      }).catch((e) => console.error("Failed to auto-sync structure to library:", e));
-    }
-  }, [currentProjectId, structure?.sections, authFetch]);
-
   // Auto-sync chords if a project is created AFTER chords were loaded
   React.useEffect(() => {
     if (currentProjectId && result?.chords && result.chords.length > 0) {
@@ -1571,25 +1617,27 @@ function Workspace() {
   }, [currentProjectId, result?.chords, authFetch]);
 
   const saveStructureSections = async (sections: Section[]) => {
-    setStructure({ sections });
-    if (!currentProjectId) return;
-    try {
-      const resp = await authFetch(
-        `${API_URL}/api/songs/${currentProjectId}/structure`,
-        {
-          method: "PATCH",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ sections }),
-        },
-      );
-      if (!resp.ok) {
-        console.error("Failed to save song structure", await resp.text());
-        alert("Saved locally, but failed to sync structure to the server.");
+    if (WORKSPACE_PREVIEW) {
+      if (!PREVIEW_LIBRARY || !previewEntry || previewEntry.job_id !== previewJob?.id) {
+        throw new Error("Save the song to your private library first.");
       }
-    } catch (e) {
-      console.error("Failed to save song structure", e);
-      alert("Saved locally, but failed to sync structure to the server.");
+      const controller = beginLibraryMutation();
+      try {
+        const updated = await patchPreviewLibrary(previewEntry, {sections}, await libraryToken(), controller.signal);
+        if (controller.signal.aborted) throw new Error("Save interrupted.");
+        rememberEntry(updated);
+        setPreviewEntry(updated);
+        setStructure({sections:updated.sections});
+      } finally { finishLibraryMutation(controller); }
+      return;
     }
+    if (!currentProjectId) throw new Error("Save the song to the library first.");
+    const resp = await authFetch(`${API_URL}/api/songs/${currentProjectId}/structure`, {
+      method: "PATCH", headers: {"Content-Type":"application/json"}, body: JSON.stringify({sections}),
+    });
+    if (!resp.ok) throw new Error("Could not save structure. Your draft is still open; retry.");
+    setStructure({sections});
+    void fetchLibrary();
   };
 
   const handleFileSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -1657,7 +1705,7 @@ function Workspace() {
   };
 
   const updateCatalogStems = async () => {
-    if (!previewJob || previewJob.owner !== accountId || loading || !result || selectingStems) return;
+    if (!previewJob || previewJob.owner !== accountId || previewJob.split === false || loading || !result || selectingStems) return;
     const controller = localUploadRef.current;
     if (!controller || controller.signal.aborted) return;
     setSelectingStems(true);
@@ -1682,9 +1730,9 @@ function Workspace() {
     const controller = localUploadRef.current;
     if (!controller || controller.signal.aborted) return;
     try {
-      const data = await readPreviewStatus(previewJob.id, session.access_token, controller.signal, STRICT_LINK_PREVIEW);
+      const data = await readPreviewStatus(previewJob.id, session.access_token, controller.signal, previewJob.split ?? STRICT_LINK_PREVIEW);
       if (controller.signal.aborted || !data.originalUrl) return;
-      if (STRICT_LINK_PREVIEW) { displayCatalogAudio(data,controller.signal,true); return; }
+      if (previewJob.split ?? STRICT_LINK_PREVIEW) { displayCatalogAudio(data,controller.signal,true); return; }
       for (const audio of Object.values(stems.current)) {
         audio.pause();
         audio.removeAttribute("src");
@@ -1711,9 +1759,9 @@ function Workspace() {
     const controller = localUploadRef.current;
     if (!controller || controller.signal.aborted) return;
     try {
-      const data = await readPreviewStatus(previewJob.id, session.access_token, controller.signal, STRICT_LINK_PREVIEW);
+      const data = await readPreviewStatus(previewJob.id, session.access_token, controller.signal, previewJob.split ?? STRICT_LINK_PREVIEW);
       if (controller.signal.aborted) return;
-      if (STRICT_LINK_PREVIEW) { displayCatalogAudio(data,controller.signal); return; }
+      if (previewJob.split ?? STRICT_LINK_PREVIEW) { displayCatalogAudio(data,controller.signal); return; }
       if (!data.stems || Object.keys(data.stems).length !== 4) return;
       for (const audio of Object.values(stems.current)) {
         audio.pause();
@@ -1732,10 +1780,10 @@ function Workspace() {
     }
   };
 
-  const acceptPreviewResult = (remote: PreviewStatus, accountId: string) => {
+  const acceptPreviewResult = (remote: PreviewStatus, accountId: string, split = STRICT_LINK_PREVIEW, displayStems = true) => {
     const summary = remote.analysis;
     if (!summary) return;
-    setPreviewJob({id: remote.jobId, owner: accountId});
+    setPreviewJob({id: remote.jobId, owner: accountId, split});
     setResult({
       bpm: summary.bpm,
       key: summary.key,
@@ -1743,7 +1791,7 @@ function Workspace() {
       duration_seconds: summary.durationSeconds,
       chords: summary.chords,
     });
-    if (!STRICT_LINK_PREVIEW && remote.stems && Object.keys(remote.stems).length === 4) {
+    if (displayStems && !split && remote.stems && Object.keys(remote.stems).length === 4) {
       const stemNames = Object.keys(remote.stems);
       for (const audio of Object.values(stems.current)) {
         audio.pause();
@@ -1766,8 +1814,96 @@ function Workspace() {
     setDurationReady(true);
   };
 
+  const ensureSongSaved = async (jobId: string, metadata: {title:string; artist:string}, signal: AbortSignal) => {
+    if (!PREVIEW_LIBRARY) return;
+    try {
+      const entry = await ensurePreviewLibrary(jobId, metadata, await libraryToken(), signal);
+      if (signal.aborted) return;
+      rememberEntry(entry);
+      setPreviewEntry(entry);
+      setNowPlaying({title:entry.title, artist:entry.artist});
+      setStructure({sections:entry.sections});
+    } catch (e) {
+      if (!signal.aborted) setPreviewLibraryError(e instanceof Error ? e.message : "Song could not be saved.");
+    }
+  };
+  const saveImportedPreviewSong = async (jobId: string, metadata: {title:string; artist:string}, signal: AbortSignal) => {
+    if (!PREVIEW_LIBRARY || signal.aborted) return;
+    const controller = beginLibraryMutation();
+    try { await ensureSongSaved(jobId, metadata, AbortSignal.any([signal, controller.signal])); }
+    finally { finishLibraryMutation(controller); }
+  };
+  const saveCurrentPreviewSong = async () => {
+    if (!previewJob || !nowPlaying || !result || loading || !maySwitchSong()) return;
+    const controller = beginLibraryMutation();
+    try { await ensureSongSaved(previewJob.id, nowPlaying, controller.signal); }
+    finally { finishLibraryMutation(controller); }
+  };
+  const openPreviewSong = async (entry: PreviewLibraryEntry) => {
+    if (!accountId || !maySwitchSong() || loading || selectingStems) return;
+    const controller = beginLibraryMutation();
+    try {
+      const remote = await readPreviewStatus(entry.job_id, await libraryToken(), controller.signal, entry.catalog);
+      if (controller.signal.aborted || remote.status !== "succeeded" || !remote.analysis)
+        throw new Error("Saved audio is no longer available.");
+      resetAnalysis();
+      localUploadRef.current?.abort();
+      projectLoadAbortRef.current?.abort();
+      if (localAudioUrlRef.current) URL.revokeObjectURL(localAudioUrlRef.current);
+      localAudioUrlRef.current = null;
+      const playback = new AbortController();
+      localUploadRef.current = playback;
+      for (const audio of Object.values(stems.current)) { audio.pause(); audio.removeAttribute("src"); }
+      setIsPlaying(false);
+      setCurrentTime(0);
+      setSliderTime(0);
+      setPreviewEntry(entry);
+      setNowPlaying({title:entry.title, artist:entry.artist});
+      setStructure({sections:entry.sections});
+      acceptPreviewResult(remote, accountId, entry.catalog, false);
+      setPreviewMode(Object.keys(remote.stems ?? {}).length ? "stems" : "quick");
+      setPickedStems(remote.selected ?? []);
+      setSavedStems(remote.selected ?? []);
+      displayCatalogAudio(remote, playback.signal);
+      setError(null);
+    } catch (e) { if (!controller.signal.aborted) setPreviewLibraryError(e instanceof Error ? e.message : "Could not open song."); }
+    finally { finishLibraryMutation(controller); }
+  };
+  const editPreviewSong = async (entry: PreviewLibraryEntry) => {
+    if (!maySwitchSong()) return;
+    const title = window.prompt("Update title",entry.title)?.trim();
+    if (!title) return;
+    const artist = window.prompt("Update artist",entry.artist)?.trim();
+    if (!artist) return;
+    const controller = beginLibraryMutation();
+    try {
+      const updated = await patchPreviewLibrary(entry, {title,artist}, await libraryToken(), controller.signal);
+      if (controller.signal.aborted) return;
+      rememberEntry(updated);
+      if (previewEntry?.job_id === entry.job_id) {
+        setPreviewEntry(updated);
+        setNowPlaying({title:updated.title, artist:updated.artist});
+        setStructure({sections:updated.sections});
+      }
+    } catch (e) { if (!controller.signal.aborted) setPreviewLibraryError(e instanceof Error ? e.message : "Could not save changes."); }
+    finally { finishLibraryMutation(controller); }
+  };
+  const removePreviewSong = async (entry: PreviewLibraryEntry) => {
+    if (!maySwitchSong() || !window.confirm("Remove this song and its saved metadata from your library? Cached audio is not deleted.")) return;
+    const controller = beginLibraryMutation();
+    try {
+      await removePreviewLibrary(entry, await libraryToken(), controller.signal);
+      if (controller.signal.aborted) return;
+      libraryRequest.current?.abort();
+      setPreviewLibraryLoading(false);
+      setPreviewEntries(previous => previous.filter(item => item.job_id !== entry.job_id));
+      if (previewEntry?.job_id === entry.job_id) setPreviewEntry(null);
+    } catch (e) { if (!controller.signal.aborted) setPreviewLibraryError(e instanceof Error ? e.message : "Could not remove song."); }
+    finally { finishLibraryMutation(controller); }
+  };
+
   const handleCatalogImport = async () => {
-    if (!STRICT_LINK_PREVIEW || !accountId || loading || selectingStems) return;
+    if (!STRICT_LINK_PREVIEW || !accountId || loading || selectingStems || !maySwitchSong()) return;
     resetAnalysis();
     localUploadRef.current?.abort();
     projectLoadAbortRef.current?.abort();
@@ -1775,6 +1911,7 @@ function Workspace() {
     localUploadRef.current = controller;
     setError(null);
     setNowPlaying(null);
+    setPreviewEntry(null);
     setLoading(true);
     setPreviewJob(null);
     setResult(null);
@@ -1811,6 +1948,7 @@ function Workspace() {
       acceptPreviewResult(remote, accountId);
       setPickedStems(remote.selected ?? []);
       setSavedStems(remote.selected ?? []);
+      await saveImportedPreviewSong(remote.jobId, {title:"Vocal Sample 37", artist:"Enlia"}, controller.signal);
     } catch (e: unknown) {
       if (!controller.signal.aborted) {
         const message = e instanceof Error ? e.message : "The verified link could not be imported.";
@@ -1825,8 +1963,9 @@ function Workspace() {
   };
 
   const analyzeFile = async (selectedFile: File) => {
+    if (!accountId || !maySwitchSong()) return;
     resetAnalysis();
-    if (!accountId) return;
+    setPreviewEntry(null);
     projectLoadAbortRef.current?.abort();
     projectLoadTokenRef.current++;
     localUploadRef.current?.abort();
@@ -1873,7 +2012,9 @@ function Workspace() {
         const remote = await runWorkspacePreview(selectedFile, previewMode, uploadSession.access_token, controller.signal,
           (stage) => setImportProgress({ stage, progress: 0 }));
         if (controller.signal.aborted || localUploadRef.current !== controller || !remote.analysis) return;
-        acceptPreviewResult(remote, accountId);
+        acceptPreviewResult(remote, accountId, false);
+        await saveImportedPreviewSong(remote.jobId, {title:fileName, artist:"Private Preview"}, controller.signal);
+        if (controller.signal.aborted) return;
         setLoading(false);
         setImportProgress(null);
         return;
@@ -2143,6 +2284,10 @@ function Workspace() {
     (!result?.extracted_stems ||
       Object.keys(result.extracted_stems).length === 0); // Stems haven't been separated yet
 
+  const legacyQuery = legacyLibraryQuery.trim().toLocaleLowerCase();
+  const visibleProjects = projects.filter(project => (project.title + " " + project.artist).toLocaleLowerCase().includes(legacyQuery));
+  visibleProjects.sort((a,b) => legacyLibrarySort === "title" ? a.title.localeCompare(b.title) :
+    (b.dateAdded ?? "").localeCompare(a.dateAdded ?? ""));
   const renderProjectRow = (p: SongProject) => (
     <div
       key={p.id}
@@ -2258,9 +2403,46 @@ function Workspace() {
 
   return (
     <div className="app-container workstation">
+      <header className="workspace-view-bar" aria-label="Workspace panels">
+        <h1 className="neon-text-gradient">AI MUSIC WORKSTATION</h1>
+        <div className="workspace-panel-buttons" role="group" aria-label="Show or hide panels">
+          {([
+            ["Library", showLibrary, setShowLibrary],
+            ["Chords / Scale", showAnalysis, setShowAnalysis],
+            ["Import", showImport, setShowImport],
+            ["Analysis", showStats, setShowStats],
+            ["Playback controls", showControls, setShowControls],
+            ["Lyrics", showLyrics, setShowLyrics],
+            ["Mixer", showStemMixer, setShowStemMixer],
+            ["Transport", showTransport, setShowTransport],
+            ["Structure", showStructure, setShowStructure],
+          ] as const).map(([label, visible, setter]) => (
+            <button type="button" key={label} className="toggle-btn"
+              aria-pressed={visible} data-active={visible ? "true" : "false"}
+              onClick={() => setter(!visible)}>{label}</button>
+          ))}
+          <button className="btn-icon" onClick={() => {
+            setShowLibrary(false); setShowAnalysis(false); setShowImport(false);
+            setShowStats(false); setShowControls(false); setShowLyrics(true);
+            setShowStemMixer(false); setShowTransport(false); setShowStructure(false);
+          }}>Lyrics only</button>
+          <button className="btn-icon" onClick={() => {
+            setShowLibrary(false); setShowAnalysis(true); setActiveTab("chord"); setShowImport(false);
+            setShowStats(false); setShowControls(false); setShowLyrics(true);
+            setShowStemMixer(false); setShowTransport(false); setShowStructure(false);
+          }}>Lyrics + chords</button>
+          <button className="btn-icon" onClick={() => {
+            setShowLibrary(true); setShowAnalysis(true); setShowImport(true);
+            setShowStats(true); setShowControls(true); setShowLyrics(true);
+            setShowStemMixer(true); setShowTransport(true); setShowStructure(true);
+          }}>Show all</button>
+        </div>
+        <button className="btn-icon" disabled={structureDirty || previewLibraryBusy} onClick={async () => { if (!maySwitchSong()) return; await signOut(); navigate("/landing"); }}>Log out</button>
+      </header>
+      <div className="workstation-columns">
       {/* COLUMN 1: LIBRARY */}
       {WORKSPACE_PREVIEW ? (
-        <aside className="col-library">
+        <aside className="col-library" hidden={!showLibrary}>
           <div className="glass-panel">
             <h2 className="section-title">Private Preview</h2>
             <p>{STRICT_LINK_PREVIEW
@@ -2269,7 +2451,17 @@ function Workspace() {
             {STRICT_LINK_PREVIEW && <p><a href={CATALOG_SAMPLE_URL} target="_blank" rel="noreferrer">Vocal Sample 37 by Enlia</a>
               {" · "}<a href="https://creativecommons.org/licenses/by/4.0/" target="_blank" rel="noreferrer">CC BY 4.0</a>
               {" · Optional stems are locally processed derivatives."}</p>}
-            <button type="button" className="btn-primary" onClick={async () => {
+            {PREVIEW_LIBRARY && <PreviewLibrary
+              entries={previewEntries} currentId={previewJob?.id}
+              loading={previewLibraryLoading} error={previewLibraryError}
+              busy={previewLibraryBusy || structureDirty || loading || selectingStems}
+              canSave={Boolean(previewJob && result && !previewEntry)}
+              refresh={() => void reloadPreviewLibrary()} save={() => void saveCurrentPreviewSong()}
+              open={entry => void openPreviewSong(entry)} edit={entry => void editPreviewSong(entry)}
+              remove={entry => void removePreviewSong(entry)}
+            />}
+            <button type="button" className="btn-primary" disabled={structureDirty || previewLibraryBusy} onClick={async () => {
+              if (!maySwitchSong()) return;
               localUploadRef.current?.abort();
               for (const audio of Object.values(stems.current)) {
                 audio.pause();
@@ -2291,7 +2483,7 @@ function Workspace() {
           </div>
         </aside>
       ) : (
-      <div className={`library-shell ${showLibrary ? "" : "is-collapsed"}`}>
+      <div className={`library-shell ${showLibrary ? "" : "is-collapsed"}`} hidden={!showLibrary}>
         <button
           className="library-toggle-btn"
           onClick={() => setShowLibrary((prev) => !prev)}
@@ -2311,6 +2503,7 @@ function Workspace() {
                   className="btn-icon"
                   title="Logout"
                   onClick={async () => {
+                    if (!maySwitchSong()) return;
                     await signOut();
                     setAuthMode("landing");
                     navigate("/landing");
@@ -2385,11 +2578,12 @@ function Workspace() {
               type="text"
               className="input-dark mb-2"
               placeholder="Search..."
+              aria-label="Search library" value={legacyLibraryQuery} onChange={event => setLegacyLibraryQuery(event.target.value)}
             />
             <div className="flex gap-1 mb-2">
-              <select className="input-dark">
-                <option>Latest</option>
-                <option>A-Z</option>
+              <select className="input-dark" aria-label="Sort library" value={legacyLibrarySort} onChange={event => setLegacyLibrarySort(event.target.value)}>
+                <option value="recent">Latest</option>
+                <option value="title">A-Z</option>
               </select>
             </div>
 
@@ -2432,7 +2626,7 @@ function Workspace() {
             <div style={{ overflowY: "auto", flex: 1, paddingRight: "5px" }}>
               {/* GROUPS */}
               {groups.map((group) => {
-                const groupSongs = projects.filter(
+                const groupSongs = visibleProjects.filter(
                   (p) => p.groupId === group.id,
                 );
                 const isCollapsed = collapsedGroups[group.id];
@@ -2502,7 +2696,7 @@ function Workspace() {
               })}
 
               {/* UNGROUPED SONGS */}
-              {projects
+              {visibleProjects
                 .filter((p) => !p.groupId || !groups.some((group) => group.id === p.groupId))
                 .map((p) => renderProjectRow(p))}
 
@@ -2525,7 +2719,7 @@ function Workspace() {
       )}
 
       {/* COLUMN 2: ANALYSIS & VISUALIZATION */}
-      <div className="col-analysis">
+      <div className="col-analysis" hidden={!showAnalysis}>
         <div className="tabs">
           <button
             className={`tab-button ${activeTab === "chord" ? "active" : ""}`}
@@ -2786,32 +2980,6 @@ function Workspace() {
 
       {/* COLUMN 3: MAIN WORKSTATION */}
       <div className="col-main">
-        {/* ── Main header row ── */}
-        <div
-          className="flex justify-between items-center"
-          style={{ padding: "0 10px" }}
-        >
-          <h1 className="neon-text-gradient m-0" style={{ fontSize: "24px" }}>
-            AI MUSIC WORKSTATION
-          </h1>
-          <div className="flex items-center gap-2">
-            <span
-              style={{ fontSize: "10px", fontWeight: "bold", color: "#888" }}
-            >
-              MASTER VOL
-            </span>
-            <input
-              type="range"
-              min="1"
-              max="100"
-              value={masterVol}
-              onChange={(e) => setMasterVol(Number(e.target.value))}
-              style={{ width: "80px" }}
-            />
-            <VolumeInput value={masterVol} onChange={setMasterVol} />
-          </div>
-        </div>
-
         {error && (
           <div
             role="alert"
@@ -2826,6 +2994,7 @@ function Workspace() {
           </div>
         )}
 
+        <section className="workspace-panel-stack" hidden={!showImport}>
         {/* Import Section — collapses to Now Playing bar when a song is loaded */}
         {nowPlaying && (!loading || (STRICT_LINK_PREVIEW && previewJob)) ? (
           <div
@@ -2858,7 +3027,10 @@ function Workspace() {
             <button
               className="btn-icon"
               style={{ fontSize: 11, color: "#aaa", whiteSpace: "nowrap" }}
+              disabled={structureDirty || previewLibraryBusy}
               onClick={() => {
+                if (!maySwitchSong()) return;
+                setPreviewEntry(null);
                 resetAnalysis();
                 localUploadRef.current?.abort();
                 setLoading(false);
@@ -2996,7 +3168,7 @@ function Workspace() {
         {WORKSPACE_PREVIEW && previewJob && previewJob.owner === accountId && (
           <div className="flex gap-2" role="group" aria-label="Private preview playback">
             <button type="button" className="btn-primary" onClick={playStoredPreviewOriginal}>Load private original</button>
-            {(STRICT_LINK_PREVIEW ? savedStems.length > 0 : previewMode === "stems") && (
+            {((previewJob.split ?? STRICT_LINK_PREVIEW) ? savedStems.length > 0 : previewMode === "stems") && (
               <button type="button" className="btn-primary" onClick={refreshPreviewStems}>Load private stems</button>
             )}
           </div>
@@ -3004,7 +3176,7 @@ function Workspace() {
         {STRICT_LINK_PREVIEW && previewJob && loading && (
           <p role="status">Original ready. Quick analysis is running…</p>
         )}
-        {STRICT_LINK_PREVIEW && previewJob && previewJob.owner === accountId && result && !loading && (
+        {STRICT_LINK_PREVIEW && previewJob && previewJob.split !== false && previewJob.owner === accountId && result && !loading && (
           <OptionalStemSelection
             pickedStems={pickedStems}
             savedStems={savedStems}
@@ -3038,8 +3210,9 @@ function Workspace() {
           </div>
         )}
 
+        </section>
         {/* Analysis Data (Tempo, Key, Transpose, Metronome) */}
-        <div className="flex gap-2">
+        <div className="flex gap-2" hidden={!showStats}>
           <div
             className="glass-panel flex-col items-center justify-center"
             style={{ flex: 1 }}
@@ -3088,7 +3261,8 @@ function Workspace() {
         </div>
 
         {/* Transpose & Transport Controls */}
-        <div className="glass-panel flex flex-col items-center gap-3">
+        <div className="glass-panel flex flex-col items-center gap-3" hidden={!showControls}>
+          <label className="flex items-center gap-2">Master volume <input type="range" min="1" max="100" value={masterVol} onChange={(e) => setMasterVol(Number(e.target.value))} aria-label="Master volume" /><VolumeInput value={masterVol} onChange={setMasterVol} /></label>
           <label className="flex items-center gap-2">
             Speed
             <select className="input-dark" aria-label="Playback speed" value={speed}
@@ -3151,68 +3325,18 @@ function Workspace() {
           </div>
         </div>
 
-        {/* LYRICS PANEL IN THE MIDDLE */}
-        <div
-          className="glass-panel"
-          style={{ flex: 1, display: "flex", flexDirection: "column" }}
-        >
-          <div className="panel-header">
-            <span className="section-title" style={{ margin: 0 }}>
-              LYRICS
-            </span>
-            <button
-              className="btn-fold"
-              onClick={() => setShowLyrics(!showLyrics)}
-              title={showLyrics ? "Collapse panel" : "Expand panel"}
-            >
-              {showLyrics ? "▲" : "▼"}
-            </button>
-          </div>
-          <div
-            className={`panel-content-collapsible ${showLyrics ? "" : "is-folded"}`}
-            style={{ flex: 1, display: "flex", flexDirection: "column" }}
-          >
-            <div
-              ref={lyricsScrollRef}
-              onScroll={handleManualScroll}
-              className="lyrics-container"
-              style={{ flex: 1, paddingRight: "5px" }}
-            >
-              {result?.lyrics && result.lyrics.length > 0 ? (
-                result.lyrics.map((seg, idx) => (
-                  <p
-                    key={idx}
-                    className={`lyric-line ${currentTime >= seg.start && currentTime <= seg.end ? "active" : ""}`}
-                    onClick={() => jumpToTime(seg.start)}
-                  >
-                    <span className="lyric-timestamp">
-                      [{seg.start.toFixed(1)}s]
-                    </span>
-                    {seg.text}
-                  </p>
-                ))
-              ) : (
-                <div
-                  style={{
-                    fontSize: "12px",
-                    color: lyricsError ? "#ff4444" : "#555",
-                    textAlign: "center",
-                    marginTop: "20px",
-                  }}
-                >
-                  {lyricsError 
-                    ? lyricsError 
-                    : isLyricsLoading 
-                        ? "Transcribing lyrics with Whisper..." 
-                        : WORKSPACE_PREVIEW ? "Lyrics unavailable in Preview" : "Lyrics not requested"}
-                </div>
-              )}
-            </div>
-          </div>
-        </div>
+        {showLyrics && <LyricsPanel
+          lines={result?.lyrics ?? []}
+          time={currentTime}
+          playing={isPlaying}
+          songKey={currentProjectId ?? previewJob?.id ?? nowPlaying?.title ?? ""}
+          emptyMessage={lyricsError ?? (isLyricsLoading ? "Transcribing lyrics with Whisper..."
+            : WORKSPACE_PREVIEW ? "Lyrics unavailable in Preview" : "Lyrics not requested")}
+          onSeek={jumpToTime}
+        />}
 
         {/* Mixer */}
-        <div className="glass-panel" style={{ paddingBottom: "4px" }}>
+        <div className="glass-panel" style={{ paddingBottom: "4px" }} hidden={!showStemMixer}>
           <div className="panel-header">
             <span className="section-title" style={{ margin: 0 }}>
               STEM MIXER
@@ -3358,7 +3482,7 @@ function Workspace() {
         </div>
 
         {/* Transport */}
-        <div className="glass-panel" style={{ marginTop: "auto" }}>
+        <div className="glass-panel" style={{ marginTop: "auto" }} hidden={!showTransport}>
           <div className="flex items-center gap-2 mb-2">
             <span style={{ fontSize: "12px", color: "#888", width: "40px" }}>
               {formatTime(currentTime)}
@@ -3465,8 +3589,12 @@ function Workspace() {
       </div>
 
       {/* COLUMN 4: SECTIONS */}
-      <div className="col-sections">
+      <div className="col-sections" hidden={!showStructure}>
         <SongStructurePanel
+          key={previewJob?.id ?? currentProjectId ?? "unsaved"}
+          canSave={WORKSPACE_PREVIEW ? Boolean(PREVIEW_LIBRARY && previewEntry && previewEntry.job_id === previewJob?.id) : Boolean(currentProjectId)}
+          duration={previewEntry?.durationSeconds ?? duration}
+          onDirtyChange={markStructureDirty}
           structure={structure}
           isStructureLoading={isStructureLoading}
           onJumpToTime={jumpToTime}
@@ -3474,6 +3602,7 @@ function Workspace() {
           isFolded={!showStructure}
           onToggleFold={() => setShowStructure(!showStructure)}
         />
+      </div>
       </div>
       <SpeedInsights />
 

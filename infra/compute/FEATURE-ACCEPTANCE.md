@@ -53,3 +53,28 @@ original tempo (even when live playback speed is changed).
 - Existing browser contract passed (early playback, optional stems/cache,
   position/mixer continuity, live gain/speed/pitch, seek and repeat). No
   production, protected music, cloud audio imports, or live worker writes.
+
+## Panel and private library candidate (2026-12-30)
+
+- All workstation panels can be independently hidden/shown; quick focus
+  presets show Lyrics only or Lyrics with Chords. A toolbar remains available
+  to restore controls. The layout wraps on small screens.
+- The lyric panel accepts real timed segments, displays millisecond timestamps,
+  seeks on line selection, follows the active line during playback, and pauses
+  auto-follow for five seconds after manual wheel/touch/keyboard interaction.
+  Native scrolling stays enabled with a visually hidden scrollbar. No lyrics
+  are invented where the Preview worker has no transcription.
+- Manual sections show fractional timestamps and seek, accept add/edit/delete,
+  validate range and overlap, and autosave with revision checking. A valid
+  persisted project is required; switching song/logout is blocked during a
+  dirty draft. Failure retains the draft; cache and media are not deleted.
+- A gated isolated server library supports auto-save of approved imports,
+  signed reopen, search/sort, metadata edits and metadata-only removal.
+  `library.sql` and the Edge routes require a separately approved isolated
+  release before `VITE_WORKSPACE_LIBRARY=true`. No production update.
+- Synthetic application/DOM tests cover two songs, account remount/isolation,
+  autosave persistence, stale revision, deletion, focus presets, timestamp seek
+  and manual lyric follow. PGlite and mocked Edge check owner/revision
+  enforcement and storage protection. Real hosted two-account acceptance
+  remains required; automatic structure inference and lyric transcription
+  remain distinct unresolved work in Preview.
