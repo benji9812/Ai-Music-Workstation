@@ -59,7 +59,7 @@ async function run() {
       };
       const connect = AudioNode.prototype.connect;
       AudioNode.prototype.connect = function (node, ...args) {
-        if (node instanceof AudioDestinationNode) {
+        if (node instanceof AudioDestinationNode && !(this.context instanceof OfflineAudioContext)) {
           const analyser = this.context.createAnalyser();
           analyser.fftSize = 8192;
           analyser.smoothingTimeConstant = 0;
@@ -163,6 +163,41 @@ async function run() {
           rate: tracks.map(track => track.playbackRate), playing: tracks.every(track => !track.paused) };
       });
     };
+    const exported = async (expectedHz, suppressedHz) => {
+      const [download] = await Promise.all([
+        page.waitForEvent("download"),
+        page.getByRole("button", { name: /EXPORT MIX/ }).click(),
+      ]);
+      assert.equal(await download.failure(), null);
+      const wave = fs.readFileSync(await download.path());
+      assert.equal(wave.toString("ascii", 0, 4), "RIFF");
+      assert.equal(wave.toString("ascii", 8, 12), "WAVE");
+      assert.equal(wave.readUInt16LE(22), 2);
+      assert.equal(wave.readUInt16LE(34), 16);
+      const sampleRate = wave.readUInt32LE(24);
+      const duration = wave.readUInt32LE(40) / (sampleRate * 4);
+      assert.ok(Math.abs(duration - 45) < 0.1);
+      const amplitude = hz => {
+        let re = 0, im = 0;
+        for (let i = 0; i < sampleRate; i++) {
+          const sample = wave.readInt16LE(44 + (sampleRate * 2 + i) * 4) / 32768;
+          const phase = i * 2 * Math.PI * hz / sampleRate;
+          re += sample * Math.cos(phase);
+          im += sample * Math.sin(phase);
+        }
+        return Math.hypot(re, im) / sampleRate;
+      };
+      // Account for narrow sidebands of the time-preserving pitch shifter.
+      const peak = hz => Math.max(...Array.from({ length: 7 }, (_, i) => amplitude(hz + i - 3)));
+      const actual = peak(expectedHz);
+      const suppressed = peak(suppressedHz);
+      console.log("EXPORT_CHECK", JSON.stringify({ expectedHz, suppressedHz, actual, suppressed, duration }));
+      assert.ok(actual > 0.003, "Expected tone missing: " + expectedHz + " Hz, amplitude " + actual);
+      assert.ok(actual > suppressed * 8, "Muted/unsoloed tone present: " + suppressedHz + " Hz, amplitude " + suppressed);
+      await download.delete();
+      return { sampleRate, duration, expectedHz, suppressedHz, actual, suppressed };
+    };
+
     const apply = async labels => {
       for (const label of labels) await page.getByRole("checkbox", { name: label, exact: true }).click();
       await button("Apply track selection").click();
@@ -218,7 +253,10 @@ async function run() {
     const mix = await measure();
     await button("Mute vocals").click();
     const muted = await measure();
+    await button("Pause").click();
+    const exportMuted = await exported(110, 440);
     await button("Mute vocals").click();
+    await button("Play").click();
     await button("Solo vocals").click();
     const solo = await measure();
     await page.getByLabel("vocals volume").press("Home");
@@ -230,6 +268,11 @@ async function run() {
     const slow = await measure();
     for (let i = 0; i < 3; i++) await page.getByTestId("transpose-toggle-plus").click();
     const pitch = await measure();
+    await button("Pause").click();
+    await button("Solo vocals").click();
+    const exportRaised = await exported(523, 131);
+    await button("Solo vocals").click();
+    await button("Play").click();
     await snap("03-mix");
     await button("»").click();
     const afterSeek = await measure();
@@ -242,11 +285,15 @@ async function run() {
     const cached = await measure();
     for (let i = 0; i < 6; i++) await page.getByTestId("transpose-toggle-minus").click();
     const lowered = await measure();
+    await button("Pause").click();
+    const exportLowered = await exported(370, 440);
+    await button("Play").click();
     await page.getByTitle("Loop / Repeat").click();
     await page.getByLabel("Seek", { exact: true }).focus();
     await page.keyboard.press("End");
     const loop = await measure();
 
+    console.log("TRANSPORT_CHECK", JSON.stringify({muted, solo, quiet, lowered, loop, cached, mix, slow, pitch, afterSeek}));
     assert.ok(Math.abs(muted.hz - 110) < 12 && Math.abs(solo.hz - 440) < 12 && quiet.db - solo.db < -20);
     assert.ok(Math.abs(lowered.hz - 370) < 8 && loop.times[0] < 3 && loop.playing);
     assert.equal(rejectedCount, 1);
@@ -259,7 +306,7 @@ async function run() {
       assert.ok(measured.count === 2 && measured.playing && measured.spreadMs < 40);
     }
     assert.ok(afterSeek.rate.every(value => value === 0.75) && afterSeek.times[0] > 10);
-    console.log(JSON.stringify({ seek, afterAnalysis, beforeSelection, selectedVoice, bothSelected, slow, pitch, afterSeek, lowered, ranges, rejectedCount, jobs }));
+    console.log(JSON.stringify({ seek, afterAnalysis, beforeSelection, selectedVoice, bothSelected, slow, pitch, afterSeek, lowered, exportMuted, exportRaised, exportLowered, ranges, rejectedCount, jobs }));
     console.log("BROWSER_PASS", screenshots);
   } finally {
     if (browser) await browser.close();
@@ -273,6 +320,6 @@ async function run() {
 
 run().catch(error => {
   // Avoid logging whole browser responses or auth payloads.
-  console.error("Browser contract test failed:", error.name);
+  console.error("Browser contract test failed:", error.name, error.stack?.split("\n").find(line => line.includes("local-browser-smoke.cjs")));
   process.exitCode = 1;
 });

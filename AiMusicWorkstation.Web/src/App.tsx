@@ -1,6 +1,7 @@
 import React from "react";
 import { deployment } from "./lib/deployment";
 import { createPitchBus } from "./lib/pitch";
+import { exportChannels, renderExportMix } from "./lib/exportMix";
 import { SpeedInsights } from "@vercel/speed-insights/react";
 import "./index.css";
 import { supabase } from "./lib/supabaseClient";
@@ -616,52 +617,6 @@ const scheduleMetroClick = (startTime: number, isAccent: boolean) => {
   osc.start(startTime);
   osc.stop(startTime + 0.05);
 };
-
-// ── WAV encoder ──────────────────────────────────────────────────────────
-// Converts a rendered AudioBuffer into a 16-bit PCM WAV ArrayBuffer.
-function encodeWav(buffer: AudioBuffer): ArrayBuffer {
-  const numChannels = buffer.numberOfChannels;
-  const sampleRate = buffer.sampleRate;
-  const numFrames = buffer.length;
-  const bytesPerSample = 2; // 16-bit
-  const dataLength = numFrames * numChannels * bytesPerSample;
-  const wavBuf = new ArrayBuffer(44 + dataLength);
-  const view = new DataView(wavBuf);
-
-  const str = (offset: number, s: string) => {
-    for (let i = 0; i < s.length; i++)
-      view.setUint8(offset + i, s.charCodeAt(i));
-  };
-
-  str(0, "RIFF");
-  view.setUint32(4, 36 + dataLength, true);
-  str(8, "WAVE");
-  str(12, "fmt ");
-  view.setUint32(16, 16, true); // PCM chunk size
-  view.setUint16(20, 1, true); // PCM format
-  view.setUint16(22, numChannels, true);
-  view.setUint32(24, sampleRate, true);
-  view.setUint32(28, sampleRate * numChannels * bytesPerSample, true);
-  view.setUint16(32, numChannels * bytesPerSample, true);
-  view.setUint16(34, 16, true);
-  str(36, "data");
-  view.setUint32(40, dataLength, true);
-
-  let offset = 44;
-  for (let i = 0; i < numFrames; i++) {
-    for (let ch = 0; ch < numChannels; ch++) {
-      const sample = Math.max(-1, Math.min(1, buffer.getChannelData(ch)[i]));
-      view.setInt16(
-        offset,
-        sample < 0 ? sample * 0x8000 : sample * 0x7fff,
-        true,
-      );
-      offset += 2;
-    }
-  }
-  return wavBuf;
-}
-// ─────────────────────────────────────────────────────────────────────────
 
 export const __testHooks = {
   refreshLibrary: () => {},
@@ -2108,64 +2063,15 @@ function Workspace() {
     if (isExporting) return;
     setIsExporting(true);
     try {
-      const stemKeys = Object.keys(stems.current);
-      const anySolo = Object.values(solos).some((s) => s);
-
-      // Decode each stem's MP3 into an AudioBuffer via a temporary AudioContext
-      const decodingCtx = new AudioContext();
-      const decoded = await Promise.all(
-        stemKeys.map(async (k) => {
-          const src = stems.current[k].src;
-          if (!src) return null;
-          try {
-            const resp = await authFetch(src);
-            if (!resp.ok) return null;
-            const ab = await resp.arrayBuffer();
-            return decodingCtx.decodeAudioData(ab);
-          } catch {
-            return null;
-          }
-        }),
-      );
-      await decodingCtx.close();
-
-      const validBuffers = decoded.filter(Boolean) as AudioBuffer[];
-      if (validBuffers.length === 0) {
-        alert("No audio data available to export.");
-        return;
-      }
-
-      const maxLength = Math.max(...validBuffers.map((b) => b.length));
-      const sampleRate = validBuffers[0].sampleRate;
-
-      // Render the mix offline
-      const offlineCtx = new OfflineAudioContext(2, maxLength, sampleRate);
-
-      stemKeys.forEach((k, i) => {
-        const buf = decoded[i];
-        if (!buf) return;
-
-        const vol = calculateStemGain(
-          volumes[k],
-          masterVol,
-          Boolean(mutes[k]),
-          Boolean(solos[k]),
-          anySolo,
-        );
-
-        const source = offlineCtx.createBufferSource();
-        source.buffer = buf;
-
-        const gain = offlineCtx.createGain();
-        gain.gain.value = vol;
-
-        source.connect(gain);
-        gain.connect(offlineCtx.destination);
-        source.start(0);
+      const channels = exportChannels(stems.current, volumes, mutes, solos, masterVol);
+      const wavArrayBuffer = await renderExportMix(channels, transposeSteps, (url) => {
+        // Signed storage URLs already carry their own permission. Never send
+        // the application bearer token to storage or other external origins.
+        if (API_URL && new URL(url).origin === new URL(API_URL).origin) {
+          return authFetch(url, { redirect: "error" });
+        }
+        return fetch(url, { credentials: "omit", redirect: "error" });
       });
-
-      const rendered = await offlineCtx.startRendering();
-      const wavArrayBuffer = encodeWav(rendered);
 
       const blob = new Blob([wavArrayBuffer], { type: "audio/wav" });
       const url = URL.createObjectURL(blob);
@@ -3540,7 +3446,7 @@ function Workspace() {
               onClick={handleExportMix}
               disabled={isExporting || !durationReady}
               title={
-                !durationReady ? "Load a song first" : "Export stems as WAV mix"
+                !durationReady ? "Load a song first" : "Export WAV with mixer and transpose at original tempo"
               }
               style={{
                 opacity: isExporting || !durationReady ? 0.6 : 1,

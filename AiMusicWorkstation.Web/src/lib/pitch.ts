@@ -13,7 +13,7 @@ export function pitchSettings(semitones: number) {
   };
 }
 
-export function createPitchBus(context: AudioContext) {
+export function createPitchGraph(context: BaseAudioContext) {
   const input = context.createGain();
   const dry = context.createGain();
   const wet = context.createGain();
@@ -51,7 +51,7 @@ export function createPitchBus(context: AudioContext) {
     return { source, split, depth, delay, fade };
   });
 
-  function setPitch(steps: number) {
+  function setPitch(steps: number, immediate = false) {
     const { descending, cyclesPerSecond } = pitchSettings(steps);
     const now = context.currentTime;
     for (const { source, delay, depth } of taps) {
@@ -59,12 +59,17 @@ export function createPitchBus(context: AudioContext) {
       delay.delayTime.setValueAtTime(descending ? windowSeconds : 0, now);
       depth.gain.setValueAtTime(descending ? -windowSeconds : windowSeconds, now);
     }
-    dry.gain.setTargetAtTime(steps === 0 ? 1 : 0, now, 0.005);
-    wet.gain.setTargetAtTime(steps === 0 ? 0 : 1, now, 0.005);
+    if (immediate) {
+      dry.gain.setValueAtTime(steps === 0 ? 1 : 0, now);
+      wet.gain.setValueAtTime(steps === 0 ? 0 : 1, now);
+    } else {
+      dry.gain.setTargetAtTime(steps === 0 ? 1 : 0, now, 0.005);
+      wet.gain.setTargetAtTime(steps === 0 ? 0 : 1, now, 0.005);
+    }
   }
 
   return {
-    input, setPitch, resume: () => context.resume(),
+    input, setPitch,
     dispose() {
       for (const tap of taps) {
         tap.source.stop();
@@ -73,6 +78,17 @@ export function createPitchBus(context: AudioContext) {
       input.disconnect();
       dry.disconnect();
       wet.disconnect();
+    },
+  };
+}
+
+export function createPitchBus(context: AudioContext) {
+  const graph = createPitchGraph(context);
+  return {
+    ...graph,
+    resume: () => context.resume(),
+    dispose() {
+      graph.dispose();
       void context.close();
     },
   };
