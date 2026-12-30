@@ -29,12 +29,14 @@ async function run() {
     for (const [file, hz] of [["input.wav", 440], ["vocals.mp3", 440], ["bass.mp3", 110]]) {
       const output = path.join(scratch, file);
       execFileSync("ffmpeg", ["-v", "error", "-f", "lavfi", "-i",
-        "sine=frequency=" + hz + ":sample_rate=44100:duration=25", "-ac", "2", output],
+        "sine=frequency=" + hz + ":sample_rate=44100:duration=45", "-ac", "2", output],
       { windowsHide: true });
       fixtures.set(file, fs.readFileSync(output));
     }
 
-    browser = await chromium.launch({ channel: "chrome", headless: true,
+    browser = await chromium.launch({ ...(process.env.AIMW_CHROMIUM_PATH
+      ? { executablePath: process.env.AIMW_CHROMIUM_PATH }
+      : { channel: "chrome" }), headless: true,
       args: ["--disable-background-networking", "--disable-sync", "--no-default-browser-check"] });
     const page = await browser.newPage({ viewport: { width: 1600, height: 1420 }, serviceWorkers: "block" });
     page.setDefaultTimeout(7500);
@@ -114,7 +116,7 @@ async function run() {
       }
       if (pathname.endsWith("/split-status")) {
         return json({ jobId: job, status: analysisReady ? "succeeded" : "running",
-          analysis: analysisReady ? { durationSeconds: 25, bpm: 120, key: "C minor", chords: [] } : null,
+          analysis: analysisReady ? { durationSeconds: 45, bpm: 120, key: "C minor", chords: [] } : null,
           originalUrl: grant + "input.wav?token=fixture",
           stems: Object.fromEntries(selected.map(stem => [stem, grant + lease + "/" + stem + ".mp3?token=fixture"])),
           selected, selectionStatus: analysisReady ? "succeeded" : null });
@@ -193,11 +195,25 @@ async function run() {
     const afterAnalysis = await measure();
     assert.ok(afterAnalysis.playing && afterAnalysis.count === 1 && afterAnalysis.times[0] > seek.times[0]);
     await button("Pause").click();
+    const beforeSelection = await measure();
 
     await apply(["Vocals"]);
+    const selectedVoice = await measure();
+    assert.ok(!selectedVoice.playing && Math.abs(selectedVoice.times[0] - beforeSelection.times[0]) < 0.1);
     await button("Play").click();
     const voice = await measure();
+    await button("Pause").click();
+    await page.getByLabel("vocals volume").press("Home");
+    await button("Solo vocals").click();
     await apply(["Bass"]);
+    const bothSelected = await measure();
+    assert.ok(!bothSelected.playing && bothSelected.count === 2);
+    assert.ok(bothSelected.times.every(time => Math.abs(time - voice.times[0]) < 0.2));
+    assert.equal(await page.getByLabel("vocals volume").inputValue(), "1");
+    assert.equal(await button("Solo vocals").getAttribute("aria-pressed"), "true");
+    assert.equal(await page.getByLabel("bass volume").inputValue(), "80");
+    await page.getByLabel("vocals volume").press("End");
+    await button("Solo vocals").click();
     await button("Play").click();
     const mix = await measure();
     await button("Mute vocals").click();
@@ -243,7 +259,7 @@ async function run() {
       assert.ok(measured.count === 2 && measured.playing && measured.spreadMs < 40);
     }
     assert.ok(afterSeek.rate.every(value => value === 0.75) && afterSeek.times[0] > 10);
-    console.log(JSON.stringify({ seek, afterAnalysis, slow, pitch, afterSeek, lowered, ranges, rejectedCount, jobs }));
+    console.log(JSON.stringify({ seek, afterAnalysis, beforeSelection, selectedVoice, bothSelected, slow, pitch, afterSeek, lowered, ranges, rejectedCount, jobs }));
     console.log("BROWSER_PASS", screenshots);
   } finally {
     if (browser) await browser.close();

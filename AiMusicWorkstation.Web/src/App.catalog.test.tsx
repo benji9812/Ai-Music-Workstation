@@ -127,17 +127,20 @@ describe("strict Vercel Preview entry point", () => {
     const bass = voice.replace("vocals.mp3", "bass.mp3");
     const result = {jobId,status:"succeeded",originalUrl,stems:{},selected:[],
       analysis:{durationSeconds:36.5,bpm:120,key:"C minor",chords:[]}};
+    let finishSelection!: (response: Response) => void;
+    const pendingSelection = new Promise<Response>(resolve => { finishSelection = resolve; });
     const fetch = vi.fn().mockResolvedValueOnce(Response.json({jobId,status:"queued"}))
       .mockResolvedValueOnce(Response.json(result))
       .mockResolvedValueOnce(Response.json({pending:true}))
       .mockResolvedValueOnce(Response.json({...result,stems:{vocals:voice},selected:["vocals"],selectionStatus:"succeeded"}))
       .mockResolvedValueOnce(Response.json({pending:true}))
-      .mockResolvedValueOnce(Response.json({...result,stems:{vocals:voice,bass},selected:["vocals","bass"],selectionStatus:"succeeded"}))
+      .mockReturnValueOnce(pendingSelection)
       .mockResolvedValueOnce(Response.json({pending:false}))
       .mockResolvedValueOnce(Response.json(result))
       .mockResolvedValueOnce(Response.json({pending:false}))
       .mockResolvedValueOnce(Response.json({...result,stems:{vocals:voice},selected:["vocals"]}));
     vi.stubGlobal("fetch",fetch);
+    const mediaSrc = vi.spyOn(HTMLMediaElement.prototype, "src", "set");
     const view = render(<App />);
     fireEvent.click(screen.getByRole("button",{name:"Use approved Audius sample"}));
     expect((screen.getByLabelText("Paste music link") as HTMLInputElement).value).toBe(CATALOG_SAMPLE_URL);
@@ -146,23 +149,52 @@ describe("strict Vercel Preview entry point", () => {
     expect(screen.queryByRole("button",{name:"Load private stems"})).toBeNull();
     expect(screen.getByRole("button",{name:"Load private original"})).toBeTruthy();
     expect(fetch).toHaveBeenCalledTimes(2);
+    const original = mediaSrc.mock.contexts[0] as HTMLAudioElement;
+    original.currentTime = 7;
     fireEvent.click(screen.getByRole("checkbox",{name:"Vocals"}));
     await act(async()=>fireEvent.click(screen.getByRole("button",{name:"Apply track selection"})));
     expect(await screen.findByRole("button",{name:"Load private stems"})).toBeTruthy();
     expect(JSON.parse(fetch.mock.calls[2][1].body)).toEqual({jobId,stems:["vocals"]});
+    const vocalAudio = mediaSrc.mock.contexts[mediaSrc.mock.calls.findIndex(([url]) => url === voice)] as HTMLAudioElement;
+    expect(vocalAudio.currentTime).toBe(7);
+    vocalAudio.currentTime = 12;
+    fireEvent.change(screen.getByRole("slider", {name: "vocals volume"}), {target: {value: "43"}});
+    fireEvent.click(screen.getByRole("button", {name: "Mute vocals"}));
     fireEvent.click(screen.getByRole("checkbox",{name:"Bass"}));
     await act(async()=>fireEvent.click(screen.getByRole("button",{name:"Apply track selection"})));
+    await waitFor(() => expect(fetch).toHaveBeenCalledTimes(6));
     expect(JSON.parse(fetch.mock.calls[4][1].body)).toEqual({jobId,stems:["vocals","bass"]});
+    // Playback and mixer changes while the worker is busy must not be overwritten.
+    vocalAudio.currentTime = 14;
+    fireEvent.change(screen.getByRole("slider", {name: "vocals volume"}), {target: {value: "55"}});
+    fireEvent.click(screen.getByRole("button", {name: "Solo vocals"}));
+    await act(async () => finishSelection(Response.json({
+      ...result, stems: {vocals: voice, bass}, selected: ["vocals", "bass"], selectionStatus: "succeeded",
+    })));
+    const bassAudio = mediaSrc.mock.contexts[mediaSrc.mock.calls.findIndex(([url]) => url === bass)] as HTMLAudioElement;
+    expect(vocalAudio.currentTime).toBe(14);
+    expect(bassAudio.currentTime).toBe(14);
+    expect((screen.getByRole("slider", {name: "vocals volume"}) as HTMLInputElement).value).toBe("55");
+    expect(screen.getByRole("button", {name: "Mute vocals"}).getAttribute("aria-pressed")).toBe("true");
+    expect(screen.getByRole("button", {name: "Solo vocals"}).getAttribute("aria-pressed")).toBe("true");
+    expect((screen.getByRole("slider", {name: "bass volume"}) as HTMLInputElement).value).toBe("80");
+    expect(screen.getByRole("button", {name: "Mute bass"}).getAttribute("aria-pressed")).toBe("false");
+    fireEvent.click(screen.getByRole("button", {name: "Solo bass"}));
     fireEvent.click(screen.getByRole("checkbox",{name:"Bass"}));
     fireEvent.click(screen.getByRole("checkbox",{name:"Vocals"}));
     await act(async()=>fireEvent.click(screen.getByRole("button",{name:"Apply track selection"})));
     await waitFor(()=>expect(screen.queryByRole("button",{name:"Load private stems"})).toBeNull());
     expect(JSON.parse(fetch.mock.calls[6][1].body)).toEqual({jobId,stems:[]});
+    expect(original.currentTime).toBe(14);
     fireEvent.click(screen.getByRole("checkbox",{name:"Vocals"}));
     await act(async()=>fireEvent.click(screen.getByRole("button",{name:"Apply track selection"})));
     expect(JSON.parse(fetch.mock.calls[8][1].body)).toEqual({jobId,stems:["vocals"]});
     expect(await screen.findByRole("button",{name:"Load private stems"})).toBeTruthy();
     expect(fetch).toHaveBeenCalledTimes(10);
+    expect(vocalAudio.currentTime).toBe(14);
+    expect((screen.getByRole("slider", {name: "vocals volume"}) as HTMLInputElement).value).toBe("80");
+    expect(screen.getByRole("button", {name: "Mute vocals"}).getAttribute("aria-pressed")).toBe("false");
+    expect(screen.getByRole("button", {name: "Solo vocals"}).getAttribute("aria-pressed")).toBe("false");
 
     const previous = auth.session.user.id;
     try {

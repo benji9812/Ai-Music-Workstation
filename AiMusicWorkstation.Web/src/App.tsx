@@ -1661,26 +1661,44 @@ function Workspace() {
   };
 
   const displayCatalogAudio = (remote: PreviewStatus, signal: AbortSignal, originalOnly = false) => {
-    cancelStart();
+    // Capture the actual playhead when the async selection completes, not when it starts.
+    const previousNames = new Set(
+      Object.keys(stems.current).filter(name => stems.current[name].getAttribute("src")),
+    );
+    const lead = activeChannels(stems.current)[0];
+    const savedTime = lead ? clampTime(lead.currentTime, durationGuardRef.current) : 0;
     const tracks = originalOnly ? {} : remote.stems ?? {};
     const names = Object.keys(tracks);
+    const nextNames = names.length ? names : ["original"];
+
+    cancelStart();
     for (const audio of Object.values(stems.current)) {
       audio.pause();
       audio.removeAttribute("src");
     }
     setIsPlaying(false);
-    setCurrentTime(0);
-    setSliderTime(0);
-    setVolumes(Object.fromEntries((names.length ? names : ["original"]).map(name => [name, 80])));
-    setMutes({});
-    setSolos({});
+
+    // Keep settings only for channels that remain active. Inactive solos must
+    // not silence the new mix, and a newly imported song starts with defaults.
+    const retain = <T,>(previous: Record<string, T>, fallback: T): Record<string, T> =>
+      Object.fromEntries(nextNames.map(name => [
+        name, previousNames.has(name) ? previous[name] ?? fallback : fallback,
+      ]));
+    setVolumes(previous => retain(previous, 80));
+    setMutes(previous => retain(previous, false));
+    setSolos(previous => retain(previous, false));
     setResult(current => current && ({...current,extracted_stems:names.length ? tracks : undefined}));
+
     if (names.length) toPreviewStemPlayback(tracks);
     else if (remote.originalUrl) void loadAudioMetadata(stems.current.original, remote.originalUrl, value => {
       durationGuardRef.current = value;
       setDuration(value);
       setDurationReady(true);
     }, signal);
+
+    // New sources seek to the retained position before playback is restarted
+    // by the user. This also avoids a late selection overriding a manual pause.
+    syncStemsToTime(savedTime);
   };
 
   const updateCatalogStems = async () => {

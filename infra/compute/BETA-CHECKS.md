@@ -118,3 +118,23 @@ requests, original/selected/cache playback, tempo and pitch, seeking and
 looping. It does not involve a cloud session or GPU. The local bundle uses
 an inert API key and must stay local. For the real protected Preview,
 configure only the isolated project and its public key per CLEAN-BETA.md.
+
+## 2026-12-30: catalog selection continuity
+
+Tested on the review branch (base `9700a5eb`) in a separate Linux checkout.
+Changing selected tracks or reloading a private mix now retains the current
+playhead and settings for still-active channels, drops removed channels' mixer
+state, and leaves playback paused at the retained position. A new import still
+starts at zero. The choice is applied to the latest playback/mixer state, not
+the state captured when the worker request began.
+
+- React/Vitest: 84 passed; lint, TypeScript and offline Vite build passed.
+- Real headless Chromium 158, synthetic 45-second media, all HTTP intercepted:
+  original remained playing through analysis; position before and after the
+  first track selection was 13.062 s; two selected channels aligned at 13.780 s.
+  Mixer settings persisted for vocals and new bass used defaults. Tempo,
+  transpose, mute, solo, seek, loop, cached selection and Range audio passed.
+  Maximum observed two-channel spread was 6 ms.
+- The smoke script accepts `AIMW_CHROMIUM_PATH` for an installed Chromium
+  executable; otherwise it uses the standard Chrome channel.
+- These checks did not exercise the live worker, Supabase writes or production.
