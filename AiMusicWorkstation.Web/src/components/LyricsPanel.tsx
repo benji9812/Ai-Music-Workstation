@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { CollapsiblePanel } from "./CollapsiblePanel";
 
 export type TimedLyric = { start: number; end: number; text: string };
 
@@ -14,9 +15,9 @@ export function activeLyricIndex(lines: TimedLyric[], time: number) {
   return lines.findIndex(line => line.start <= time && time < line.end);
 }
 
-export function LyricsPanel({ lines, time, playing, songKey, emptyMessage, onSeek }: {
+export function LyricsPanel({ lines, time, playing, songKey, emptyMessage, onSeek, expanded = true, onToggle = () => {} }: {
   lines: TimedLyric[]; time: number; playing: boolean; songKey: string;
-  emptyMessage: string; onSeek: (seconds: number) => void;
+  emptyMessage: string; onSeek: (seconds: number) => void; expanded?: boolean; onToggle?: () => void;
 }) {
   const scroller = useRef<HTMLDivElement>(null);
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -39,21 +40,18 @@ export function LyricsPanel({ lines, time, playing, songKey, emptyMessage, onSee
   }, [songKey]);
 
   useEffect(() => {
-    if (!following || active < 0 || !scroller.current) return;
+    if (!expanded || !following || active < 0 || !scroller.current) return;
     const container = scroller.current;
     const row = container.children[active] as HTMLElement | undefined;
     if (!row) return;
     const top = row.offsetTop - container.clientHeight / 2 + row.offsetHeight / 2;
     const reduceMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
     container.scrollTo?.({ top, behavior: playing && !reduceMotion ? "smooth" : "instant" });
-  }, [active, following, playing, songKey]);
+  }, [active, following, playing, songKey, expanded]);
 
   return (
-    <section className="glass-panel lyrics-panel" aria-label="Lyrics panel">
-      <div className="panel-header">
-        <h2 className="section-title">LYRICS</h2>
-        {!following && <button className="btn-icon" onClick={resume}>Follow playback</button>}
-      </div>
+    <CollapsiblePanel title="Lyrics" expanded={expanded} onToggle={onToggle} className="lyrics-panel"
+      actions={!following && <button className="btn-icon" onClick={resume}>Follow playback</button>}>
       <div className="lyrics-container" ref={scroller} tabIndex={0} aria-label="Timed lyrics"
         onWheel={manual} onTouchStart={manual}
         onKeyDown={event => {
@@ -68,6 +66,6 @@ export function LyricsPanel({ lines, time, playing, songKey, emptyMessage, onSee
           </button>
         )) : <p className="empty-panel">{emptyMessage}</p>}
       </div>
-    </section>
+    </CollapsiblePanel>
   );
 }

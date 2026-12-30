@@ -123,13 +123,28 @@ describe("private preview library and autosave",()=>{
     await screen.findByText("Saved to library.");
     expect(api.songs["owner-a"].find(row=>row.job_id===id2)?.sections).toEqual([]);
     fireEvent.click(screen.getByRole("button",{name:"Done"}));
-    // Library search/sort are real, and the focus presets remain reversible.
+    // Every panel has its own persistent disclosure in the same header.
     fireEvent.change(screen.getByRole("textbox",{name:"Search library"}),{target:{value:"Vocal"}});
     expect(within(library()).queryByText("Second fixture")).toBeNull();
-    fireEvent.click(screen.getByRole("button",{name:"Lyrics only"}));
+    const labels = ["Library","Chords / Scale","Import / Now Playing","Tempo","Time Signature","Key","Playback Controls","Lyrics","Stem Mixer","Transport","Song Structure"];
+    expect(screen.queryByRole("button",{name:"Lyrics only"})).toBeNull();
+    expect(screen.queryByRole("button",{name:"Lyrics + chords"})).toBeNull();
+    for(const label of labels.filter(item=>item!=="Lyrics")){
+      const toggle=screen.getByRole("button",{name:"Minimize "+label});
+      const content=document.getElementById(toggle.getAttribute("aria-controls")!);
+      expect(content?.hidden).toBe(false);
+      fireEvent.click(toggle);
+      expect(screen.getByRole("button",{name:"Maximize "+label}).getAttribute("aria-expanded")).toBe("false");
+      expect(content?.hidden).toBe(true);
+    }
     expect(screen.queryByRole("region",{name:"Private song library"})).toBeNull();
     expect(screen.getByRole("region",{name:"Lyrics panel"})).toBeTruthy();
-    fireEvent.click(screen.getByRole("button",{name:"Show all"}));
+    fireEvent.click(screen.getByRole("button",{name:"Minimize Lyrics"}));
+    expect(screen.getByRole("button",{name:"Maximize Lyrics"}).getAttribute("aria-expanded")).toBe("false");
+    for(const label of labels){
+      fireEvent.click(screen.getByRole("button",{name:"Maximize "+label}));
+      expect(screen.getByRole("button",{name:"Minimize "+label}).getAttribute("aria-expanded")).toBe("true");
+    }
     expect(library()).toBeTruthy();
     auth.session={user:{id:"owner-b"},access_token:"owner-b"};
     view.rerender(<App/>);

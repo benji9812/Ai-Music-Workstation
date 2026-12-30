@@ -751,15 +751,13 @@ body {
     color: var(--neon-cyan);
 }
 
-/* Flexible workstation layout: all panels remain discoverable in the view bar. */
+/* Flexible workstation layout: each panel keeps a visible disclosure header. */
 .workstation { flex-direction: column; min-width: 0; width: 100%; }
 .workstation [hidden] { display: none !important; }
 .workspace-view-bar { position: sticky; top: 0; z-index: 20; background: var(--color-surface);
   border: 1px solid var(--color-border); border-radius: 10px; padding: 10px;
   display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .workspace-view-bar h1 { margin: 0; font-size: 15px; }
-.workspace-panel-buttons { display: flex; gap: 6px; flex-wrap: wrap; flex: 1; }
-.workspace-panel-buttons .toggle-btn { padding: 5px 8px; font-size: 11px; }
 .workstation-columns { display: flex; gap: 10px; min-width: 0; flex: 1; align-items: stretch; }
 .workstation .col-main { min-width: min(320px, 100%); flex: 1 1 420px; }
 .workspace-panel-stack { display: flex; flex-direction: column; gap: 10px; }
@@ -785,9 +783,31 @@ body {
   }
   .workstation .library-shell { width: 100%; }
   .workspace-view-bar { position: static; }
-  .workspace-panel-buttons { flex-basis: 100%; }
 }
 
 .library-song { display: flex; flex-direction: column; width: 100%; text-align: left; }
 .library-song[aria-current="true"] { border-color: var(--neon-cyan); }
 .library-song strong, .library-song span { overflow-wrap: anywhere; }
+
+/* Each panel uses the same fixed-position disclosure; no global presets. */
+.workspace-view-bar { justify-content: space-between; }
+.workstation-panel { padding: 12px; min-width: 0; gap: 8px; align-self: stretch; }
+.workstation-panel.is-minimized { flex: 0 0 auto; min-height: 0; gap: 0; padding-block: 9px; }
+.workstation-panel-header { display: flex; flex-wrap: wrap; gap: 6px; align-items: flex-start; min-width: 0; min-height: 28px; position: relative; padding-right: 34px; }
+.workstation-panel-header .section-title { margin: 0; flex: 1 1 auto; line-height: 26px; font-size: 11px; }
+.workstation-panel-actions { display: flex; gap: 5px; align-items: center; flex-wrap: wrap; }
+.workstation-panel-toggle { width: 28px; height: 28px; flex: 0 0 28px; display: grid; place-items: center;
+  font: inherit; color: var(--text-main); background: var(--color-surface-offset); border: 1px solid var(--color-border);
+  border-radius: 6px; cursor: pointer; position: absolute; top: 0; right: 0; padding: 0; }
+.workstation-panel-toggle:hover, .workstation-panel-toggle:focus-visible { color: var(--neon-cyan); border-color: var(--neon-cyan); }
+.workstation-panel-content { display: flex; flex-direction: column; min-width: 0; gap: 9px; }
+.workstation-stat-panels { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 8px; align-items: start; }
+.workstation-stat-panels .analysis-value-row { justify-content: center; }
+.workstation-panel.playback-settings .workstation-panel-content { align-items: center; }
+.workstation-panel.lyrics-panel:not(.is-minimized) { flex: 1 1 auto; min-height: 220px; }
+.workstation-panel.lyrics-panel.is-minimized { min-height: 0; }
+.workstation .col-library, .workstation .col-analysis, .workstation .col-sections { align-self: flex-start; }
+@media (max-width: 540px) { .workstation-stat-panels { grid-template-columns: 1fr; } }
+/* Each statistic minimizes independently; do not stretch a collapsed card
+   to the height of its still-expanded grid siblings. */
+.workstation-stat-panels > .workstation-panel { align-self: start; width: 100%; }

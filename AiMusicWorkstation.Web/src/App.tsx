@@ -9,6 +9,7 @@ import { LoginForm } from "./components/LoginForm";
 import { RegisterForm } from "./components/RegisterForm";
 import { Landing } from "./Landing";
 import { LyricsPanel, formatTimestamp } from "./components/LyricsPanel";
+import { CollapsiblePanel } from "./components/CollapsiblePanel";
 import { OptionalStemSelection } from "./components/OptionalStemSelection";
 import { useAuthStore } from "./store/authStore";
 import { WORKSPACE_PREVIEW, STRICT_LINK_PREVIEW, CATALOG_SAMPLE_URL, runCatalogPreview,
@@ -239,15 +240,9 @@ function SongStructurePanel({
   }, [isEditing, dirty, editError, isSaving, handleSave]);
 
   return (
-    <div className="glass-panel" style={{ flex: 1 }}>
-      <div className="panel-header">
-        <div className="flex items-center gap-2">
-          <span className="section-title" style={{ margin: 0 }}>
-            SONG STRUCTURE
-          </span>
+    <CollapsiblePanel title="Song Structure" expanded={!isFolded} onToggle={onToggleFold}
+      actions={<div className="flex items-center gap-1">
           {renderSourceBadge(structure?.sectionsSource)}
-        </div>
-        <div className="flex items-center gap-1">
           {isEditing && (
             <button
               className="btn-primary"
@@ -271,20 +266,9 @@ function SongStructurePanel({
           >
             {isEditing ? "Done" : "Edit"}
           </button>
-          <button
-            className="btn-fold"
-            onClick={onToggleFold}
-            title={isFolded ? "Collapse panel" : "Expand panel"}
-          >
-            {isFolded ? "▼" : "▲"}
-          </button>
-        </div>
-      </div>
+        </div>}>
       {isEditing && <p role="status">{isSaving ? "Saving to library…" : dirty ? "Unsaved edits — finish or discard before switching songs." : saved ? "Saved to library." : "Changes save automatically."}</p>}
-      <div
-        className={`panel-content-collapsible ${isFolded ? "is-folded" : ""}`}
-        style={{ flex: 1, display: "flex", flexDirection: "column" }}
-      >
+      <div style={{ minHeight: 0, display: "flex", flexDirection: "column" }}>
         <div style={{ overflowY: "auto", flex: 1, paddingRight: "5px" }}>
           {isStructureLoading ? (
             // Skeleton rows while structure is being fetched
@@ -430,7 +414,7 @@ function SongStructurePanel({
           )}
         </div>
       </div>
-    </div>
+    </CollapsiblePanel>
   );
 }
 
@@ -794,7 +778,9 @@ function Workspace() {
   const [showStemMixer, setShowStemMixer] = useState(true);
   const [showAnalysis, setShowAnalysis] = useState(true);
   const [showImport, setShowImport] = useState(true);
-  const [showStats, setShowStats] = useState(true);
+  const [showTempo, setShowTempo] = useState(true);
+  const [showTimeSignature, setShowTimeSignature] = useState(true);
+  const [showKey, setShowKey] = useState(true);
   const [showControls, setShowControls] = useState(true);
   const [showTransport, setShowTransport] = useState(true);
 
@@ -2405,46 +2391,15 @@ function Workspace() {
     <div className="app-container workstation">
       <header className="workspace-view-bar" aria-label="Workspace panels">
         <h1 className="neon-text-gradient">AI MUSIC WORKSTATION</h1>
-        <div className="workspace-panel-buttons" role="group" aria-label="Show or hide panels">
-          {([
-            ["Library", showLibrary, setShowLibrary],
-            ["Chords / Scale", showAnalysis, setShowAnalysis],
-            ["Import", showImport, setShowImport],
-            ["Analysis", showStats, setShowStats],
-            ["Playback controls", showControls, setShowControls],
-            ["Lyrics", showLyrics, setShowLyrics],
-            ["Mixer", showStemMixer, setShowStemMixer],
-            ["Transport", showTransport, setShowTransport],
-            ["Structure", showStructure, setShowStructure],
-          ] as const).map(([label, visible, setter]) => (
-            <button type="button" key={label} className="toggle-btn"
-              aria-pressed={visible} data-active={visible ? "true" : "false"}
-              onClick={() => setter(!visible)}>{label}</button>
-          ))}
-          <button className="btn-icon" onClick={() => {
-            setShowLibrary(false); setShowAnalysis(false); setShowImport(false);
-            setShowStats(false); setShowControls(false); setShowLyrics(true);
-            setShowStemMixer(false); setShowTransport(false); setShowStructure(false);
-          }}>Lyrics only</button>
-          <button className="btn-icon" onClick={() => {
-            setShowLibrary(false); setShowAnalysis(true); setActiveTab("chord"); setShowImport(false);
-            setShowStats(false); setShowControls(false); setShowLyrics(true);
-            setShowStemMixer(false); setShowTransport(false); setShowStructure(false);
-          }}>Lyrics + chords</button>
-          <button className="btn-icon" onClick={() => {
-            setShowLibrary(true); setShowAnalysis(true); setShowImport(true);
-            setShowStats(true); setShowControls(true); setShowLyrics(true);
-            setShowStemMixer(true); setShowTransport(true); setShowStructure(true);
-          }}>Show all</button>
-        </div>
         <button className="btn-icon" disabled={structureDirty || previewLibraryBusy} onClick={async () => { if (!maySwitchSong()) return; await signOut(); navigate("/landing"); }}>Log out</button>
       </header>
       <div className="workstation-columns">
       {/* COLUMN 1: LIBRARY */}
+      <aside className="col-library">
+      <CollapsiblePanel title="Library" expanded={showLibrary} onToggle={() => setShowLibrary(!showLibrary)}>
       {WORKSPACE_PREVIEW ? (
-        <aside className="col-library" hidden={!showLibrary}>
-          <div className="glass-panel">
-            <h2 className="section-title">Private Preview</h2>
+          <div className="workspace-panel-stack">
+            <span className="section-title">Private Preview</span>
             <p>{STRICT_LINK_PREVIEW
               ? "Strict link test. Only the reviewed Audius recording is enabled; no other recording will be substituted."
               : "This test workspace keeps audio in a separate private bucket. The production library and link imports are not connected."}</p>
@@ -2481,23 +2436,9 @@ function Workspace() {
               navigate("/landing");
             }}>Sign out</button>
           </div>
-        </aside>
       ) : (
-      <div className={`library-shell ${showLibrary ? "" : "is-collapsed"}`} hidden={!showLibrary}>
-        <button
-          className="library-toggle-btn"
-          onClick={() => setShowLibrary((prev) => !prev)}
-          aria-label={showLibrary ? "Hide library panel" : "Show library panel"}
-          title={showLibrary ? "Hide library" : "Show library"}
-        >
-          {showLibrary ? "◀" : "▶"}
-        </button>
-        <div className={`col-library ${showLibrary ? "" : "is-collapsed"}`}>
-          <div className="glass-panel" style={{ flex: 1 }}>
+          <div className="workspace-panel-stack">
             <div className="panel-header">
-              <span className="section-title" style={{ margin: 0 }}>
-                LIBRARY
-              </span>
               <div className="flex gap-1">
                 <button
                   className="btn-icon"
@@ -2714,12 +2655,13 @@ function Workspace() {
               )}
             </div>
           </div>
-        </div>
-      </div>
       )}
+      </CollapsiblePanel>
+      </aside>
 
       {/* COLUMN 2: ANALYSIS & VISUALIZATION */}
-      <div className="col-analysis" hidden={!showAnalysis}>
+      <div className="col-analysis">
+        <CollapsiblePanel title="Chords / Scale" expanded={showAnalysis} onToggle={() => setShowAnalysis(!showAnalysis)}>
         <div className="tabs">
           <button
             className={`tab-button ${activeTab === "chord" ? "active" : ""}`}
@@ -2976,6 +2918,7 @@ function Workspace() {
             )}
           </div>
         </div>
+        </CollapsiblePanel>
       </div>
 
       {/* COLUMN 3: MAIN WORKSTATION */}
@@ -2994,11 +2937,11 @@ function Workspace() {
           </div>
         )}
 
-        <section className="workspace-panel-stack" hidden={!showImport}>
+        <CollapsiblePanel title="Import / Now Playing" expanded={showImport} onToggle={() => setShowImport(!showImport)}>
         {/* Import Section — collapses to Now Playing bar when a song is loaded */}
         {nowPlaying && (!loading || (STRICT_LINK_PREVIEW && previewJob)) ? (
           <div
-            className="glass-panel"
+            className="import-panel-content"
             style={{
               display: "flex",
               alignItems: "center",
@@ -3058,7 +3001,7 @@ function Workspace() {
             </button>
           </div>
         ) : (
-          <div className="glass-panel">
+          <div className="import-panel-content">
             {importProgress ? (
               /* Live progress bar while importing */
               <div style={{ padding: "8px 0" }}>
@@ -3210,14 +3153,10 @@ function Workspace() {
           </div>
         )}
 
-        </section>
-        {/* Analysis Data (Tempo, Key, Transpose, Metronome) */}
-        <div className="flex gap-2" hidden={!showStats}>
-          <div
-            className="glass-panel flex-col items-center justify-center"
-            style={{ flex: 1 }}
-          >
-            <span className="section-title">TEMPO</span>
+        </CollapsiblePanel>
+        {/* Analysis Data */}
+        <div className="workstation-stat-panels">
+          <CollapsiblePanel title="Tempo" expanded={showTempo} onToggle={() => setShowTempo(!showTempo)}>
             <div className="analysis-value-row">
               <span
                 className="highlight-cyan"
@@ -3227,12 +3166,8 @@ function Workspace() {
               </span>
               {renderSourceBadge(result?.bpmSource)}
             </div>
-          </div>
-          <div
-            className="glass-panel flex-col items-center justify-center"
-            style={{ flex: 1 }}
-          >
-            <span className="section-title">TIME SIG</span>
+          </CollapsiblePanel>
+          <CollapsiblePanel title="Time Signature" expanded={showTimeSignature} onToggle={() => setShowTimeSignature(!showTimeSignature)}>
             <div className="analysis-value-row">
               <span
                 className="highlight-cyan"
@@ -3242,12 +3177,8 @@ function Workspace() {
               </span>
               {renderSourceBadge(result?.timeSigSource)}
             </div>
-          </div>
-          <div
-            className="glass-panel flex-col items-center justify-center"
-            style={{ flex: 1 }}
-          >
-            <span className="section-title">KEY</span>
+          </CollapsiblePanel>
+          <CollapsiblePanel title="Key" expanded={showKey} onToggle={() => setShowKey(!showKey)}>
             <div className="analysis-value-row">
               <span
                 className="highlight-cyan"
@@ -3257,11 +3188,11 @@ function Workspace() {
               </span>
               {renderSourceBadge(result?.keySource)}
             </div>
-          </div>
+          </CollapsiblePanel>
         </div>
 
         {/* Transpose & Transport Controls */}
-        <div className="glass-panel flex flex-col items-center gap-3" hidden={!showControls}>
+        <CollapsiblePanel title="Playback Controls" expanded={showControls} onToggle={() => setShowControls(!showControls)} className="playback-settings">
           <label className="flex items-center gap-2">Master volume <input type="range" min="1" max="100" value={masterVol} onChange={(e) => setMasterVol(Number(e.target.value))} aria-label="Master volume" /><VolumeInput value={masterVol} onChange={setMasterVol} /></label>
           <label className="flex items-center gap-2">
             Speed
@@ -3323,9 +3254,9 @@ function Workspace() {
               🥁 Metro
             </button>
           </div>
-        </div>
+        </CollapsiblePanel>
 
-        {showLyrics && <LyricsPanel
+        <LyricsPanel expanded={showLyrics} onToggle={() => setShowLyrics(!showLyrics)}
           lines={result?.lyrics ?? []}
           time={currentTime}
           playing={isPlaying}
@@ -3333,15 +3264,11 @@ function Workspace() {
           emptyMessage={lyricsError ?? (isLyricsLoading ? "Transcribing lyrics with Whisper..."
             : WORKSPACE_PREVIEW ? "Lyrics unavailable in Preview" : "Lyrics not requested")}
           onSeek={jumpToTime}
-        />}
+        />
 
         {/* Mixer */}
-        <div className="glass-panel" style={{ paddingBottom: "4px" }} hidden={!showStemMixer}>
-          <div className="panel-header">
-            <span className="section-title" style={{ margin: 0 }}>
-              STEM MIXER
-            </span>
-            {canSeparateStems && (
+        <CollapsiblePanel title="Stem Mixer" expanded={showStemMixer} onToggle={() => setShowStemMixer(!showStemMixer)}
+          actions={canSeparateStems && (
               <button
                 className="btn-primary"
                 onClick={() => {
@@ -3356,19 +3283,7 @@ function Workspace() {
               >
                 {isSeparatingStems ? "Separating..." : "Separate Stems"}
               </button>
-            )}
-            <button
-              className="btn-fold"
-              onClick={() => setShowStemMixer(!showStemMixer)}
-              title={showStemMixer ? "Collapse panel" : "Expand panel"}
-            >
-              {showStemMixer ? "▲" : "▼"}
-            </button>
-          </div>
-          <div
-            className={`panel-content-collapsible ${showStemMixer ? "" : "is-folded"}`}
-          >
-
+            )}>
             <div className="mixer-grid">
               {result?.extracted_stems &&
               Object.keys(result.extracted_stems).length > 0 ? (
@@ -3478,11 +3393,10 @@ function Workspace() {
                 </div>
               )}
             </div>
-          </div>
-        </div>
+        </CollapsiblePanel>
 
         {/* Transport */}
-        <div className="glass-panel" style={{ marginTop: "auto" }} hidden={!showTransport}>
+        <CollapsiblePanel title="Transport" expanded={showTransport} onToggle={() => setShowTransport(!showTransport)}>
           <div className="flex items-center gap-2 mb-2">
             <span style={{ fontSize: "12px", color: "#888", width: "40px" }}>
               {formatTime(currentTime)}
@@ -3585,11 +3499,11 @@ function Workspace() {
               {isExporting ? "⏳ Exporting…" : "💾 EXPORT MIX"}
             </button>
           </div>
-        </div>
+        </CollapsiblePanel>
       </div>
 
       {/* COLUMN 4: SECTIONS */}
-      <div className="col-sections" hidden={!showStructure}>
+      <div className="col-sections">
         <SongStructurePanel
           key={previewJob?.id ?? currentProjectId ?? "unsaved"}
           canSave={WORKSPACE_PREVIEW ? Boolean(PREVIEW_LIBRARY && previewEntry && previewEntry.job_id === previewJob?.id) : Boolean(currentProjectId)}

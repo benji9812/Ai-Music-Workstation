@@ -56,9 +56,10 @@ original tempo (even when live playback speed is changed).
 
 ## Panel and private library candidate (2026-12-30)
 
-- All workstation panels can be independently hidden/shown; quick focus
-  presets show Lyrics only or Lyrics with Chords. A toolbar remains available
-  to restore controls. The layout wraps on small screens.
+- Every workstation panel has the same upper-right minimize/maximize chevron.
+  Content collapses upward to the panel's own title row; the control remains
+  visible and can restore the panel. No global toggles or focus presets. Tempo,
+  Time Signature and Key have their own disclosure; layout wraps on small screens.
 - The lyric panel accepts real timed segments, displays millisecond timestamps,
   seeks on line selection, follows the active line during playback, and pauses
   auto-follow for five seconds after manual wheel/touch/keyboard interaction.
@@ -73,8 +74,14 @@ original tempo (even when live playback speed is changed).
   `library.sql` and the Edge routes require a separately approved isolated
   release before `VITE_WORKSPACE_LIBRARY=true`. No production update.
 - Synthetic application/DOM tests cover two songs, account remount/isolation,
-  autosave persistence, stale revision, deletion, focus presets, timestamp seek
+  autosave persistence, stale revision, deletion, individual disclosure controls, timestamp seek
   and manual lyric follow. PGlite and mocked Edge check owner/revision
   enforcement and storage protection. Real hosted two-account acceptance
   remains required; automatic structure inference and lyric transcription
   remain distinct unresolved work in Preview.
+
+Panel layout correction: the 11 individual arrows all remain visible when
+minimized, no preset buttons remain, and the actual browser contract checks
+collapse/restore and header positioning at desktop and phone widths.
+`panel-browser-smoke.cjs` passed using the synthetic offline build; 92
+frontend tests passed. Real hosted lyric transcription remains unimplemented.

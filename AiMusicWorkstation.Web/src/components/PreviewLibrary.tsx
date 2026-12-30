@@ -16,7 +16,6 @@ export function PreviewLibrary({entries, currentId, loading, error, busy, canSav
   else if(sort === "artist") matches.sort((a,b) => a.artist.localeCompare(b.artist) || a.title.localeCompare(b.title));
   else matches.sort((a,b) => b.updated_at.localeCompare(a.updated_at));
   return <section aria-label="Private song library">
-    <h2 className="section-title">Library</h2>
     <input className="input-dark" aria-label="Search library" placeholder="Search title or artist" value={query} onChange={event => setQuery(event.target.value)} />
     <select className="input-dark" aria-label="Sort library" value={sort} onChange={event => setSort(event.target.value)}>
       <option value="recent">Recently changed</option><option value="title">Title</option><option value="artist">Artist</option>
